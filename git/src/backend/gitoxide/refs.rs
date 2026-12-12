@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use gix::bstr::ByteSlice;
 
 use super::{OrGix, unsupported};
-use crate::refs::Ref;
+use crate::refs::{Ref, WorktreeEntry};
 use crate::{GixError, Unsupported};
 
 /// The short name of the branch `HEAD` points at, or `None` when it's
@@ -97,6 +97,81 @@ pub(super) fn list(repo: &gix::Repository, prefixes: &[&str]) -> Result<Vec<Ref>
     }
     refs.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(refs)
+}
+
+/// Every ref under `refs/`, with its committer time if it points at a
+/// commit, newest first, as `git for-each-ref --sort=-committerdate`
+/// lists them. Refs with the same time, or none, are in name order.
+pub(super) fn by_date(
+    repo: &gix::Repository,
+) -> Result<Vec<(String, String, Option<i64>)>, GixError> {
+    let mut refs = Vec::new();
+    for r in list(repo, &[])? {
+        let time = if r.kind == "commit" {
+            let id = gix::ObjectId::from_hex(r.id.as_bytes()).or_gix()?;
+            Some(repo.find_commit(id).or_gix()?.time().or_gix()?.seconds)
+        } else {
+            None
+        };
+        let Ok(name) = String::from_utf8(r.name) else {
+            return unsupported(Unsupported::Operation("ref names that aren't UTF-8"));
+        };
+        refs.push((name, r.id, time));
+    }
+    // Git takes a missing time as 0. The sort is stable, so the name
+    // order of `list` breaks ties.
+    refs.sort_by_key(|(_, _, time)| std::cmp::Reverse(time.unwrap_or(0)));
+    Ok(refs)
+}
+
+/// The committer time of the commit `rev` names, or peels to, in seconds
+/// since the Unix epoch. `None` if it names none.
+pub(super) fn committer_time(repo: &gix::Repository, rev: &str) -> Result<Option<i64>, GixError> {
+    let Some(id) = resolve(repo, OsStr::new(rev))? else {
+        return Ok(None);
+    };
+    let id = gix::ObjectId::from_hex(id.as_bytes()).or_gix()?;
+    let Ok(commit) = repo.find_object(id).or_gix()?.peel_to_commit() else {
+        return Ok(None);
+    };
+    Ok(Some(commit.time().or_gix()?.seconds))
+}
+
+/// The main worktree, unless it's bare, then each linked worktree, as
+/// `git worktree list` lists them.
+pub(super) fn worktrees(repo: &gix::Repository) -> Result<Vec<WorktreeEntry>, GixError> {
+    let main = repo.main_repo().or_gix()?;
+    let mut entries = Vec::new();
+    if let Some(dir) = main.workdir() {
+        entries.push(WorktreeEntry {
+            dir: dir.to_path_buf(),
+            head: Some(head_id(&main)?),
+            prunable: false,
+        });
+    }
+    for proxy in repo.worktrees().or_gix()? {
+        let prunable = proxy.is_prunable();
+        let dir = proxy.base().or_gix()?;
+        let linked = proxy
+            .into_repo_with_possibly_inaccessible_worktree()
+            .or_gix()?;
+        entries.push(WorktreeEntry {
+            dir,
+            head: Some(head_id(&linked)?),
+            prunable,
+        });
+    }
+    Ok(entries)
+}
+
+/// The commit `HEAD` points at in `repo`, or all zeros on an unborn
+/// branch, as `git worktree list` shows it.
+fn head_id(repo: &gix::Repository) -> Result<String, GixError> {
+    let id = repo.head().or_gix()?.id().map(|id| id.detach());
+    Ok(id
+        .unwrap_or_else(|| gix::ObjectId::null(repo.object_hash()))
+        .to_hex()
+        .to_string())
 }
 
 #[cfg(test)]
@@ -212,5 +287,119 @@ mod tests {
 
         run(dir, &["checkout", "-q", "--detach", "HEAD~1"]);
         check("detached");
+    }
+
+    /// Commit at `time`, in seconds since the Unix epoch.
+    fn commit_at(dir: &std::path::Path, file: &str, time: i64) {
+        std::fs::write(dir.join(file), time.to_string()).unwrap();
+        run(dir, &["add", file]);
+        let date = format!("@{time} +0000");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["commit", "-q", "-m", file])
+            .env("GIT_COMMITTER_DATE", &date)
+            .env("GIT_AUTHOR_DATE", &date)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn reads_dates_worktrees_and_remotes_as_git_does() {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        commit_at(dir, "a.txt", 1_600_000_000);
+        run(dir, &["branch", "old"]);
+        run(dir, &["tag", "-a", "-m", "annotated", "v1"]);
+        commit_at(dir, "b.txt", 1_700_000_000);
+        // Two refs at the same time, to check the order of ties.
+        run(dir, &["branch", "same-b"]);
+        run(dir, &["branch", "same-a"]);
+        run(dir, &["tag", "light"]);
+        run(dir, &["tag", "tree", "HEAD^{tree}"]);
+        run(
+            dir,
+            &["remote", "add", "origin", "https://example.com/repo.git"],
+        );
+        run(dir, &["update-ref", "refs/remotes/origin/main", "old"]);
+        run(
+            dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        let trees = tempfile::tempdir().unwrap();
+        let [linked, gone, locked, detached] =
+            ["linked", "gone", "locked", "detached"].map(|name| trees.path().join(name));
+        for name in ["linked", "gone", "locked"] {
+            let path = trees.path().join(name);
+            run(
+                dir,
+                &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()],
+            );
+        }
+        run(
+            dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                detached.to_str().unwrap(),
+            ],
+        );
+        run(dir, &["worktree", "lock", locked.to_str().unwrap()]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        std::fs::remove_dir_all(&locked).unwrap();
+
+        for at in [dir.to_path_buf(), linked.clone()] {
+            let (gitoxide, _) = Gitoxide::open(&at).unwrap();
+            let shell = Shell::open(&at).0;
+            let shown = at.display();
+            // gix itself, since the backend would hide a failure behind
+            // `git`'s answer.
+            let repo = gitoxide.repo.to_thread_local();
+            assert_eq!(
+                super::by_date(&repo).unwrap(),
+                shell.refs_by_date().unwrap(),
+                "refs by date in {shown}"
+            );
+            assert_eq!(
+                super::worktrees(&repo).unwrap(),
+                shell.worktrees().unwrap(),
+                "worktrees in {shown}"
+            );
+            // gix doesn't classify an unknown revision, so the backend
+            // asks Git.
+            assert_eq!(
+                gitoxide.committer_time("nothing").unwrap(),
+                shell.committer_time("nothing").unwrap()
+            );
+            for rev in [
+                "HEAD",
+                "old",
+                "v1",
+                "light",
+                "tree",
+                "HEAD^{tree}",
+                "origin/HEAD",
+            ] {
+                assert_eq!(
+                    super::committer_time(&repo, rev).unwrap(),
+                    shell.committer_time(rev).unwrap(),
+                    "committer time of {rev} in {shown}"
+                );
+            }
+            for remote in ["origin", "nothing"] {
+                assert_eq!(
+                    gitoxide.remote_exists(remote),
+                    shell.remote_exists(remote),
+                    "remote {remote} in {shown}"
+                );
+            }
+        }
     }
 }

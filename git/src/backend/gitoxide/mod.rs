@@ -431,11 +431,17 @@ impl Backend for Gitoxide {
     }
 
     fn refs_by_date(&self) -> Result<Vec<(String, String, Option<i64>)>, BackendError> {
-        self.git("listing refs by date")?.refs_by_date()
+        let refs = refs::by_date(&self.repo.to_thread_local());
+        self.or_git("for-each-ref --sort=-committerdate", refs, || {
+            self.shell.refs_by_date()
+        })
     }
 
     fn committer_time(&self, rev: &str) -> Result<Option<i64>, BackendError> {
-        self.git("reading commit dates")?.committer_time(rev)
+        let time = refs::committer_time(&self.repo.to_thread_local(), rev);
+        self.or_git("log -1 --format=%ct", time, || {
+            self.shell.committer_time(rev)
+        })
     }
 
     fn remote_branches_containing(&self, commit: &str) -> Result<Vec<String>, BackendError> {
@@ -444,7 +450,8 @@ impl Backend for Gitoxide {
     }
 
     fn worktrees(&self) -> Result<Vec<WorktreeEntry>, BackendError> {
-        self.git("listing worktrees")?.worktrees()
+        let worktrees = refs::worktrees(&self.repo.to_thread_local());
+        self.or_git("worktree list", worktrees, || self.shell.worktrees())
     }
 
     fn header_reader(&self) -> Result<Box<dyn HeaderReader>, BackendError> {
@@ -612,13 +619,14 @@ impl Backend for Gitoxide {
     }
 
     fn remote_exists(&self, name: &str) -> bool {
-        if self.falls_back {
-            return self.shell.remote_exists(name);
-        }
-        self.repo
+        // Git also reads remotes from `.git/remotes` and `.git/branches`,
+        // which gix doesn't.
+        let found = self
+            .repo
             .to_thread_local()
             .find_remote(name)
-            .is_ok_and(|remote| remote.url(gix::remote::Direction::Fetch).is_some())
+            .is_ok_and(|remote| remote.url(gix::remote::Direction::Fetch).is_some());
+        found || (self.falls_back && self.shell.remote_exists(name))
     }
 
     fn remote_tags(&self, remote: &str) -> Result<String, BackendError> {
