@@ -89,8 +89,9 @@ pub fn boomtown() -> ! {
     panic!("Sample panic message: Sample error message: Sample wrapped error message");
 }
 
-/// Where [`crash`] writes, once the command has opened its repository.
-static CRASH_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// Where [`crash`] writes, once the command has opened its repository,
+/// and the repository, which tells it the Git version.
+static CRASH_DIR: OnceLock<(PathBuf, git_lfs_git::Repo)> = OnceLock::new();
 
 /// Write crash logs to `repo`'s log directory. Outside a repository,
 /// none are written.
@@ -98,16 +99,16 @@ pub fn set_crash_dir(repo: &git_lfs_git::Repo) {
     if repo.exists()
         && let Ok(dir) = log_dir(repo)
     {
-        CRASH_DIR.set(dir).ok();
+        CRASH_DIR.set((dir, repo.clone())).ok();
     }
 }
 
 /// Write a crash log with `report`, and say where it is.
 pub fn crash(report: &str) {
-    let Some(dir) = CRASH_DIR.get() else {
+    let Some((dir, repo)) = CRASH_DIR.get() else {
         return;
     };
-    match write_crash_log(dir, report) {
+    match write_crash_log(dir, repo, report) {
         Ok(path) => {
             eprintln!();
             eprintln!("Errors logged to '{}'.", path.display());
@@ -117,16 +118,17 @@ pub fn crash(report: &str) {
     }
 }
 
-fn write_crash_log(dir: &Path, report: &str) -> io::Result<PathBuf> {
+fn write_crash_log(dir: &Path, repo: &git_lfs_git::Repo, report: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{}.log", panic_timestamp()));
-    fs::write(&path, crash_log(report))?;
+    fs::write(&path, crash_log(repo, report))?;
     Ok(path)
 }
 
 /// The text of a crash log with `report`.
-fn crash_log(report: &str) -> String {
-    let git_version = crate::git_version::output().unwrap_or_else(|| "git: <unknown>".to_owned());
+fn crash_log(repo: &git_lfs_git::Repo, report: &str) -> String {
+    let git_version =
+        crate::git_version::output(repo).unwrap_or_else(|| "git: <unknown>".to_owned());
     // Upstream logs the program's base name.
     let mut args = std::env::args_os();
     let prog = args

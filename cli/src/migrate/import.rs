@@ -216,8 +216,8 @@ fn import_no_rewrite(
         .map_err(FileError::at(FileAction::Read, &repo_root))?;
     // Each path must already be tracked by the working tree's
     // attributes. The shell tests grep these errors.
-    let attrs = git_lfs_git::AttrSet::from_workdir(&repo_root)?;
-    let listing = git_lfs_git::attr::list_lfs_patterns(&repo_root, repo.config())?;
+    let attrs = git_lfs_git::AttrSet::from_workdir(repo, &repo_root)?;
+    let listing = git_lfs_git::attr::list_lfs_patterns(repo, &repo_root)?;
     if listing.tracked().next().is_none() {
         return Err(MigrateError::NoLfsFilters);
     }
@@ -289,13 +289,12 @@ fn import_no_rewrite(
         }
     };
 
-    let cwd = repo.cwd();
     // Git's message went to stderr already.
-    git_lfs_git::index::add(cwd, &opts.paths).map_err(MigrateError::step(Step::Stage))?;
+    git_lfs_git::index::add(repo, &opts.paths).map_err(MigrateError::step(Step::Stage))?;
 
     // HEAD may already have the pointers, if the working tree files
     // were committed through the clean filter.
-    let staged = git_lfs_git::index::has_staged_changes(cwd, &opts.paths)
+    let staged = git_lfs_git::index::has_staged_changes(repo, &opts.paths)
         .map_err(MigrateError::step(Step::Commit))?;
     if !staged {
         return Ok(stats);
@@ -304,7 +303,7 @@ fn import_no_rewrite(
     // Only the converted files, so that anything else that's staged
     // stays staged. Upstream commits only these too, but then drops the
     // other changes.
-    git_lfs_git::index::commit_only(cwd, &message, &opts.paths)
+    git_lfs_git::index::commit_only(repo, &message, &opts.paths)
         .map_err(MigrateError::step(Step::Commit))?;
 
     Ok(stats)

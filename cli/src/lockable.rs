@@ -161,7 +161,7 @@ pub fn enforce_paths(repo: &git_lfs_git::Repo, files: Vec<PathBuf>) -> Result<()
     if !lockable_readonly_enabled(repo.config()) {
         return Ok(());
     }
-    let attrs = AttrSet::from_workdir(repo.cwd()).map_err(LockableError::Attributes)?;
+    let attrs = AttrSet::from_workdir(repo, repo.cwd()).map_err(LockableError::Attributes)?;
     if !files
         .iter()
         .any(|f| attrs.is_lockable(&f.to_string_lossy()))
@@ -258,7 +258,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("foo.dat"), "x").unwrap();
         std::fs::write(tmp.path().join(".gitattributes"), "*.dat lockable\n").unwrap();
-        let attrs = AttrSet::from_workdir(tmp.path()).unwrap();
+        let attrs =
+            AttrSet::from_workdir(&git_lfs_git::Repo::open(tmp.path()).unwrap(), tmp.path())
+                .unwrap();
         apply_modes(
             tmp.path(),
             [PathBuf::from("foo.dat")],
@@ -281,7 +283,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("foo.dat"), "x").unwrap();
         std::fs::write(tmp.path().join(".gitattributes"), "*.dat lockable\n").unwrap();
-        let attrs = AttrSet::from_workdir(tmp.path()).unwrap();
+        let attrs =
+            AttrSet::from_workdir(&git_lfs_git::Repo::open(tmp.path()).unwrap(), tmp.path())
+                .unwrap();
         let mut held_set = HashSet::new();
         held_set.insert("foo.dat".to_string());
         apply_modes(
@@ -311,7 +315,9 @@ mod tests {
         p.set_mode(0o644);
         std::fs::set_permissions(&f, p).unwrap();
 
-        let attrs = AttrSet::from_workdir(tmp.path()).unwrap(); // empty
+        let attrs =
+            AttrSet::from_workdir(&git_lfs_git::Repo::open(tmp.path()).unwrap(), tmp.path())
+                .unwrap(); // empty
         apply_modes(
             tmp.path(),
             [PathBuf::from("foo.bin")],

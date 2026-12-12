@@ -4,7 +4,7 @@
 //! finding its directories or listing its config. Its methods are
 //! operations, not Git commands, so that something other than the `git`
 //! binary could answer them. A [`Repo`](crate::Repo) holds one, and the
-//! rest of the crate goes through it.
+//! rest of the crate goes through it: nothing else runs `git`.
 //!
 //! [`Shell`] runs `git`. With the `gitoxide` feature, `Gitoxide` reads
 //! the repository with gix, and hands the rest to a [`Shell`].
@@ -13,6 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
 use std::sync::Arc;
 
 use crate::cat_file::{BlobContent, CatFileHeader};
@@ -23,7 +24,7 @@ use crate::refs::{Ref, WorktreeEntry};
 use crate::repo::Layout;
 use crate::rev_list::{Limits, RevListEntry};
 use crate::scanner::PointerEntry;
-use crate::{BackendError, CommandError, Error};
+use crate::{BackendError, CommandError, Error, GitCommand};
 
 #[cfg(feature = "gitoxide")]
 mod gitoxide;
@@ -100,15 +101,15 @@ pub(crate) trait Backend: fmt::Debug + Send + Sync {
     /// The value of `key` in the config file `scope` names.
     ///
     /// `None` if the key isn't set or the file can't be read.
-    fn config_get(&self, scope: ConfigScope, key: &str) -> Result<Option<String>, BackendError>;
+    fn config_get(&self, scope: &ConfigScope, key: &str) -> Result<Option<String>, BackendError>;
 
     /// Set `key` to `value` in the config file `scope` names, replacing
     /// every value it had.
-    fn config_set(&self, scope: ConfigScope, key: &str, value: &str) -> Result<(), BackendError>;
+    fn config_set(&self, scope: &ConfigScope, key: &str, value: &str) -> Result<(), BackendError>;
 
     /// Remove every value of `key` from the config file `scope` names.
     /// Nothing to remove isn't an error.
-    fn config_unset(&self, scope: ConfigScope, key: &str) -> Result<(), BackendError>;
+    fn config_unset(&self, scope: &ConfigScope, key: &str) -> Result<(), BackendError>;
 
     /// Each key in Git's config that matches the regular expression
     /// `pattern`, with its value, in the order Git reads them.
@@ -282,6 +283,65 @@ pub(crate) trait Backend: fmt::Debug + Send + Sync {
         first_parent: bool,
         side: DiffSide,
     ) -> Result<LogPointers, BackendError>;
+
+    /// What `git version` prints, such as `git version 2.39.5`. `None` if
+    /// Git can't be run.
+    fn git_version(&self) -> Option<String>;
+
+    /// The absolute Git directory of the repository at `path`, found
+    /// without the `GIT_*` variables, which point at this one.
+    fn git_dir_at(&self, path: &Path) -> Result<PathBuf, BackendError>;
+
+    /// What `git var GIT_ATTR_SYSTEM` prints, the path of the system
+    /// attributes file. `None` where Git is older than 2.42 and has no
+    /// such variable.
+    fn system_attributes_var(&self) -> Option<String>;
+
+    /// Whether `name` is a configured remote.
+    fn remote_exists(&self, name: &str) -> bool;
+
+    /// What `git ls-remote --tags` lists for `remote`: an object ID and a
+    /// ref name per line, with a tab between.
+    fn remote_tags(&self, remote: &str) -> Result<String, BackendError>;
+
+    /// Fetch each of `remotes`.
+    fn fetch(&self, remotes: &[String]) -> Result<(), BackendError>;
+
+    /// Run `git clone <args>`, with each of `config` set through `-c`,
+    /// and Git's output going to ours.
+    fn clone_repository(
+        &self,
+        config: &[&str],
+        args: &[String],
+    ) -> Result<ExitStatus, BackendError>;
+
+    /// Run `command` in each submodule, and in theirs, with the output
+    /// going to ours.
+    fn submodule_foreach(&self, command: &str) -> Result<ExitStatus, BackendError>;
+
+    /// Start `git fast-export` for the commits that `include` reaches and
+    /// `exclude` doesn't, with its stdout and stderr piped.
+    fn fast_export(
+        &self,
+        include: &[OsString],
+        exclude: &[OsString],
+    ) -> Result<(Child, GitCommand), BackendError>;
+
+    /// Start `git fast-import --force`, with its stdin and stderr piped,
+    /// to write its marks to `marks` if that's given.
+    fn fast_import(&self, marks: Option<&Path>) -> Result<(Child, GitCommand), BackendError>;
+
+    /// Check out `HEAD` over the working tree and the index.
+    fn checkout_head(&self) -> Result<(), BackendError>;
+
+    /// Stage `paths`.
+    fn add(&self, paths: &[OsString]) -> Result<(), BackendError>;
+
+    /// Whether the index differs from `HEAD` in any of `paths`.
+    fn has_staged_changes(&self, paths: &[OsString]) -> Result<bool, BackendError>;
+
+    /// Commit `paths` as they are in the working tree, with `message`.
+    fn commit_only(&self, message: &OsStr, paths: &[OsString]) -> Result<(), BackendError>;
 }
 
 /// Which side of a diff to read.

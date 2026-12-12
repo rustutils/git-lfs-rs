@@ -14,7 +14,7 @@ fn git(cwd: &Path) -> Command {
 
 /// Check out `HEAD` over the working tree and the index, which discards
 /// the changes to tracked files.
-pub fn checkout_head(cwd: &Path) -> Result<(), BackendError> {
+pub(super) fn checkout_head(cwd: &Path) -> Result<(), BackendError> {
     let mut command = git(cwd);
     command.args(["checkout", "-f", "HEAD", "--"]);
     crate::error::checked_output(&mut command)?;
@@ -23,7 +23,7 @@ pub fn checkout_head(cwd: &Path) -> Result<(), BackendError> {
 
 /// Stage `paths`. Git's messages go to stderr, so a failure has only the
 /// exit code.
-pub fn add(cwd: &Path, paths: &[OsString]) -> Result<(), BackendError> {
+pub(super) fn add(cwd: &Path, paths: &[OsString]) -> Result<(), BackendError> {
     let mut command = git(cwd);
     command.arg("add").args(paths);
     let status = command
@@ -36,7 +36,7 @@ pub fn add(cwd: &Path, paths: &[OsString]) -> Result<(), BackendError> {
 }
 
 /// Whether the index differs from `HEAD` in any of `paths`.
-pub fn has_staged_changes(cwd: &Path, paths: &[OsString]) -> Result<bool, BackendError> {
+pub(super) fn has_staged_changes(cwd: &Path, paths: &[OsString]) -> Result<bool, BackendError> {
     let mut command = git(cwd);
     command
         .args(["diff", "--cached", "--quiet", "--"])
@@ -49,7 +49,11 @@ pub fn has_staged_changes(cwd: &Path, paths: &[OsString]) -> Result<bool, Backen
 
 /// Commit `paths` as they are in the working tree, with `message`, and
 /// leave anything else that is staged as it is.
-pub fn commit_only(cwd: &Path, message: &OsStr, paths: &[OsString]) -> Result<(), BackendError> {
+pub(super) fn commit_only(
+    cwd: &Path,
+    message: &OsStr,
+    paths: &[OsString],
+) -> Result<(), BackendError> {
     let mut command = git(cwd);
     command
         .args(["commit", "-q", "--allow-empty-message", "-m"])

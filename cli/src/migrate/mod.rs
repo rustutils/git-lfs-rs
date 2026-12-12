@@ -418,7 +418,7 @@ fn remote_tag_commits(repo: &git_lfs_git::Repo) -> Result<Vec<String>, MigrateEr
     // the tag object.
     let mut tags: std::collections::BTreeMap<String, String> = Default::default();
     for remote in repo.remotes()? {
-        let listing = git_lfs_git::remote::ls_tags(repo.cwd(), remote)
+        let listing = git_lfs_git::remote::ls_tags(repo, remote)
             .map_err(MigrateError::step(Step::ListRemoteTags(remote.clone())))?;
         for line in listing.lines() {
             let Some((oid, name)) = line.split_once('\t') else {
@@ -445,12 +445,11 @@ fn remote_tag_commits(repo: &git_lfs_git::Repo) -> Result<Vec<String>, MigrateEr
 
 /// Run `git fetch` for every remote.
 fn fetch_remotes(repo: &git_lfs_git::Repo) -> Result<(), MigrateError> {
-    let cwd = repo.cwd();
     let remotes = repo.remotes()?;
     if remotes.is_empty() {
         return Ok(());
     }
-    git_lfs_git::remote::fetch(cwd, remotes).map_err(MigrateError::step(Step::Fetch))
+    git_lfs_git::remote::fetch(repo, remotes).map_err(MigrateError::step(Step::Fetch))
 }
 
 /// Every ref under `refs/remotes/`, or none if `git` fails.

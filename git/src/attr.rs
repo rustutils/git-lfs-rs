@@ -37,7 +37,7 @@ use gix_attributes::{
 };
 use gix_glob::pattern::Case;
 
-use crate::{Config, FileAction, FileError};
+use crate::{Config, FileAction, FileError, Repo};
 
 /// A queryable set of `.gitattributes` patterns.
 pub struct AttrSet {
@@ -120,17 +120,17 @@ impl AttrSet {
             .expect("a directory given as a string is a valid Git path");
     }
 
-    /// Load every `.gitattributes` under `repo_root`, plus the
-    /// repository's `info/attributes` if it exists.
+    /// Load every `.gitattributes` under `repo_root`, plus `repo`'s
+    /// `info/attributes` if it exists.
     ///
     /// Directories named `.git` are skipped at any depth. See the
     /// [module docs](self) for precedence.
-    pub fn from_workdir(repo_root: &Path) -> Result<Self, FileError> {
+    pub fn from_workdir(repo: &Repo, repo_root: &Path) -> Result<Self, FileError> {
         let mut me = Self::empty();
 
         // Read first, so its macros are known to every `.gitattributes`,
         // but added last.
-        let info = info_attributes_path(repo_root);
+        let info = info_attributes_path(repo, repo_root);
         let info_patterns = match fs::read(&info) {
             Ok(bytes) if patterns_parse(&bytes, info.display()) => Some(me.intake_buffer(&bytes)),
             Ok(_) => None,
@@ -492,30 +492,30 @@ enum FilterEffect {
 /// List the pattern lines that set the filter or are lockable, for
 /// `git lfs track` with no arguments.
 ///
-/// Reads the user's global attributes file, `.git/info/attributes`, and
-/// every `.gitattributes` under `repo_root`, in that order. Other lines
-/// are skipped. Macros are followed, and a macro declared in one file
-/// applies to the files read after it.
+/// Reads the system and global attributes files, `repo`'s
+/// `info/attributes`, and every `.gitattributes` under `repo_root`, in
+/// that order. Other lines are skipped. Macros are followed, and a macro
+/// declared in one file applies to the files read after it.
 ///
 /// This only tokenizes lines. It does not match patterns against paths.
-pub fn list_lfs_patterns(repo_root: &Path, config: &Config) -> Result<PatternListing, FileError> {
+pub fn list_lfs_patterns(repo: &Repo, repo_root: &Path) -> Result<PatternListing, FileError> {
     let mut listing = PatternListing::default();
     let mut macros = MacroState::default();
 
     // The system file comes first, then the global one, so that each can use
     // the macros the ones before it define, as in upstream.
-    if let Some((path, bytes)) = read_system_attributes(repo_root)
+    if let Some((path, bytes)) = read_system_attributes(repo)
         && patterns_parse(&bytes, &path)
     {
         scan_attr_lines(&bytes, &path, &mut listing, &mut macros, true);
     }
-    if let Some((path, bytes)) = read_global_attributes(config)
+    if let Some((path, bytes)) = read_global_attributes(repo.config())
         && patterns_parse(&bytes, &path)
     {
         scan_attr_lines(&bytes, &path, &mut listing, &mut macros, true);
     }
 
-    let info = info_attributes_path(repo_root);
+    let info = info_attributes_path(repo, repo_root);
     if info.exists() {
         let bytes = read(&info)?;
         if patterns_parse(&bytes, info.display()) {
@@ -554,8 +554,8 @@ pub fn list_lfs_patterns(repo_root: &Path, config: &Config) -> Result<PatternLis
 /// Git 2.42 and later report the path with `git var GIT_ATTR_SYSTEM`. Older
 /// Git has no such variable, and then the path is `$PREFIX/etc/gitattributes`,
 /// with `/` for an unset `PREFIX`, as in upstream.
-fn read_system_attributes(repo_root: &Path) -> Option<(String, Vec<u8>)> {
-    let path = match crate::backend::shell::system_attributes_var(repo_root) {
+fn read_system_attributes(repo: &Repo) -> Option<(String, Vec<u8>)> {
+    let path = match repo.backend().system_attributes_var() {
         Some(var) => PathBuf::from(var.lines().next()?),
         None => std::env::var_os("PREFIX")
             .filter(|p| !p.is_empty())
@@ -654,12 +654,12 @@ fn scan_attr_lines(
 ///
 /// It's in the common Git directory, so a linked worktree, whose `.git` is
 /// a file, shares the main worktree's.
-fn info_attributes_path(repo_root: &Path) -> PathBuf {
+fn info_attributes_path(repo: &Repo, repo_root: &Path) -> PathBuf {
     let dot_git = repo_root.join(".git");
     let git_dir = if dot_git.is_dir() {
         dot_git
     } else {
-        crate::path::git_common_dir(repo_root).unwrap_or(dot_git)
+        repo.common_dir().map_or(dot_git, Path::to_path_buf)
     };
     git_dir.join("info").join("attributes")
 }
@@ -975,7 +975,7 @@ mod tests {
         )
         .unwrap();
 
-        let s = AttrSet::from_workdir(tmp.path()).unwrap();
+        let s = AttrSet::from_workdir(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         assert!(s.is_lfs_tracked("a.bin"));
         assert!(s.is_lfs_tracked("sub/a.bin"));
     }
@@ -987,7 +987,7 @@ mod tests {
         std::fs::write(tmp.path().join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
         std::fs::write(tmp.path().join("sub/.gitattributes"), "*.bin -filter\n").unwrap();
 
-        let s = AttrSet::from_workdir(tmp.path()).unwrap();
+        let s = AttrSet::from_workdir(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         assert!(s.is_lfs_tracked("a.bin"));
         // Deeper -filter wins for paths within sub/.
         assert!(!s.is_lfs_tracked("sub/a.bin"));
@@ -1003,7 +1003,7 @@ mod tests {
         )
         .unwrap();
 
-        let s = AttrSet::from_workdir(tmp.path()).unwrap();
+        let s = AttrSet::from_workdir(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         assert!(s.is_lfs_tracked("a.bin"));
     }
 
@@ -1039,7 +1039,7 @@ mod tests {
         )
         .unwrap();
 
-        let listing = list_lfs_patterns(tmp.path(), &Config::load(tmp.path()).unwrap()).unwrap();
+        let listing = list_lfs_patterns(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         let tracked: Vec<(&str, &str)> = listing
             .tracked()
             .map(|p| (p.pattern.as_str(), p.source.as_str()))
@@ -1074,7 +1074,7 @@ mod tests {
              *.bin filter=lfs -text\n",
         )
         .unwrap();
-        let listing = list_lfs_patterns(tmp.path(), &Config::load(tmp.path()).unwrap()).unwrap();
+        let listing = list_lfs_patterns(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         let tracked: Vec<&PatternEntry> = listing.tracked().collect();
         assert_eq!(tracked.len(), 1);
         assert_eq!(tracked[0].pattern, "*.bin");
@@ -1088,7 +1088,7 @@ mod tests {
             b"  \xff*.bin filter=lfs -text\n*.dat filter=lfs\n",
         )
         .unwrap();
-        let listing = list_lfs_patterns(tmp.path(), &Config::load(tmp.path()).unwrap()).unwrap();
+        let listing = list_lfs_patterns(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         let tracked: Vec<&PatternEntry> = listing.tracked().collect();
         assert_eq!(tracked[0].pattern, "\u{fffd}*.bin");
         assert_eq!(tracked[0].pattern_bytes, b"\xff*.bin");
@@ -1104,7 +1104,7 @@ mod tests {
              *.bin filter=lfs diff=lfs merge=lfs\n",
         )
         .unwrap();
-        let listing = list_lfs_patterns(tmp.path(), &Config::load(tmp.path()).unwrap()).unwrap();
+        let listing = list_lfs_patterns(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         assert_eq!(listing.patterns.len(), 2);
         assert_eq!(listing.patterns[0].pattern, "*.psd");
         assert!(listing.patterns[0].lockable);
@@ -1124,7 +1124,7 @@ mod tests {
              *.dat lfs\n",
         )
         .unwrap();
-        let listing = list_lfs_patterns(tmp.path(), &Config::load(tmp.path()).unwrap()).unwrap();
+        let listing = list_lfs_patterns(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         let tracked: Vec<&str> = listing.tracked().map(|p| p.pattern.as_str()).collect();
         assert_eq!(tracked, vec!["*.dat"]);
     }
@@ -1142,7 +1142,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(tmp.path().join(".gitattributes"), "*.dat lfs\n").unwrap();
-        let listing = list_lfs_patterns(tmp.path(), &Config::load(tmp.path()).unwrap()).unwrap();
+        let listing = list_lfs_patterns(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         let tracked: Vec<&str> = listing.tracked().map(|p| p.pattern.as_str()).collect();
         assert_eq!(tracked, vec!["*.dat"]);
     }
@@ -1160,7 +1160,7 @@ mod tests {
              other.dat !lfs\n",
         )
         .unwrap();
-        let listing = list_lfs_patterns(tmp.path(), &Config::load(tmp.path()).unwrap()).unwrap();
+        let listing = list_lfs_patterns(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         let tracked: Vec<&str> = listing.tracked().map(|p| p.pattern.as_str()).collect();
         let excluded: Vec<&str> = listing.excluded().map(|p| p.pattern.as_str()).collect();
         assert_eq!(tracked, vec!["**/*.dat"]);
@@ -1176,7 +1176,7 @@ mod tests {
              a.dat !filter\n",
         )
         .unwrap();
-        let listing = list_lfs_patterns(tmp.path(), &Config::load(tmp.path()).unwrap()).unwrap();
+        let listing = list_lfs_patterns(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         assert_eq!(listing.patterns.len(), 2);
         assert!(listing.patterns[0].tracked);
         assert_eq!(listing.patterns[1].pattern, "a.dat");
@@ -1200,7 +1200,7 @@ mod tests {
         )
         .unwrap();
 
-        let s = AttrSet::from_workdir(tmp.path()).unwrap();
+        let s = AttrSet::from_workdir(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         assert!(!s.is_lfs_tracked("a.bin"));
         assert!(!s.is_lfs_tracked("sub/a.bin"));
         assert!(!s.is_lockable("a.bin"));
@@ -1217,7 +1217,7 @@ mod tests {
         .unwrap();
         std::fs::write(tmp.path().join(".gitattributes"), "*.dat lfs\n*.tmp !lfs\n").unwrap();
 
-        let s = AttrSet::from_workdir(tmp.path()).unwrap();
+        let s = AttrSet::from_workdir(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         assert!(s.is_lfs_tracked("a.dat"));
         assert!(!s.is_lfs_tracked("a.tmp"));
     }
@@ -1256,7 +1256,11 @@ mod tests {
         std::fs::write(main.join(".git/info/attributes"), "*.bin filter=lfs\n").unwrap();
         git(&main, &["worktree", "add", "-q", "../wt"]);
 
-        let s = AttrSet::from_workdir(&tmp.path().join("wt")).unwrap();
+        let s = AttrSet::from_workdir(
+            &Repo::open(&tmp.path().join("wt")).unwrap(),
+            &tmp.path().join("wt"),
+        )
+        .unwrap();
         assert!(s.is_lfs_tracked("a.bin"));
     }
 
@@ -1268,7 +1272,7 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
         std::fs::write(tmp.path().join(".git/.gitattributes"), "*.bin filter=lfs\n").unwrap();
 
-        let s = AttrSet::from_workdir(tmp.path()).unwrap();
+        let s = AttrSet::from_workdir(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         assert!(!s.is_lfs_tracked("a.bin"));
     }
 }

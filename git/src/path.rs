@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crate::{BackendError, Error};
+use crate::Error;
 
 /// Expand a leading `~` or `~/` in a path setting to `$HOME`, as Git does.
 ///
@@ -21,27 +21,6 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(path)
-}
-
-/// The Git directory shared by all worktrees of the repository containing
-/// `cwd`.
-///
-/// This is the main `.git`, even from a linked worktree. Without linked
-/// worktrees it's the same as the Git directory.
-///
-/// The path is absolute if `cwd` is. [`Repo::common_dir`](crate::Repo::common_dir)
-/// is the same, looked up once.
-pub(crate) fn git_common_dir(cwd: &Path) -> Result<PathBuf, Error> {
-    git_common_dir_command(cwd).map_err(|source| Error::FindRepository { source })
-}
-
-/// [`git_common_dir`], with the error from the `git` command it runs.
-fn git_common_dir_command(cwd: &Path) -> Result<PathBuf, BackendError> {
-    let p = crate::backend::shell::common_dir(cwd)?;
-    // `--git-common-dir` can print a path relative to `cwd`, such as
-    // `.git`, `.`, or `.git/.`.
-    let absolute = if p.is_absolute() { p } else { cwd.join(p) };
-    Ok(clean(&absolute))
 }
 
 /// Remove `.` components from `p`, and `..` components with the component

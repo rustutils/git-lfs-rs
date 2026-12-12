@@ -408,7 +408,7 @@ pub fn unlock(
     let lockable_readonly = crate::lockable::lockable_readonly_enabled(repo.config());
     // Only printed with `--json`. A failure also goes to stderr.
     let mut report: Vec<UnlockJsonEntry> = Vec::new();
-    let attrs = git_lfs_git::AttrSet::from_workdir(&root).ok();
+    let attrs = git_lfs_git::AttrSet::from_workdir(repo, &root).ok();
 
     if let Some(id) = opts.id.clone() {
         match client.delete_lock(&id, refspec.as_deref(), opts.force) {

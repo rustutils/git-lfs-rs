@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 use super::{Backend, DiffSide, HeaderReader, LogPointers, ObjectReader};
 use crate::config::{ConfigList, ConfigScope, parse_list_entries};
@@ -14,14 +14,14 @@ use crate::object::TreeEntry;
 use crate::refs::{Ref, WorktreeEntry};
 use crate::repo::Layout;
 use crate::rev_list::{Limits, RevListEntry};
-use crate::{BackendError, CommandError, Error};
+use crate::{BackendError, CommandError, Error, GitCommand};
 
 mod cat_file;
 mod diff_index;
-pub(crate) mod fast;
-pub(crate) mod index;
+mod fast;
+mod index;
 mod log;
-pub(crate) mod remote;
+mod remote;
 
 /// Runs `git -C <dir>` for each operation.
 #[derive(Debug, Clone)]
@@ -223,20 +223,26 @@ impl Backend for Shell {
             .collect())
     }
 
-    fn config_get(&self, scope: ConfigScope, key: &str) -> Result<Option<String>, BackendError> {
-        config_get_in(&self.cwd, scope.flag(), key).map_err(Into::into)
+    fn config_get(&self, scope: &ConfigScope, key: &str) -> Result<Option<String>, BackendError> {
+        config_get_in(&self.cwd, &scope.arg(), key).map_err(Into::into)
     }
 
-    fn config_set(&self, scope: ConfigScope, key: &str, value: &str) -> Result<(), BackendError> {
+    fn config_set(&self, scope: &ConfigScope, key: &str, value: &str) -> Result<(), BackendError> {
         let mut command = self.git();
-        command.args(["config", scope.flag(), "--replace-all", key, value]);
+        command
+            .arg("config")
+            .arg(scope.arg())
+            .args(["--replace-all", key, value]);
         checked_output(&mut command)?;
         Ok(())
     }
 
-    fn config_unset(&self, scope: ConfigScope, key: &str) -> Result<(), BackendError> {
+    fn config_unset(&self, scope: &ConfigScope, key: &str) -> Result<(), BackendError> {
         let mut command = self.git();
-        command.args(["config", scope.flag(), "--unset-all", key]);
+        command
+            .arg("config")
+            .arg(scope.arg())
+            .args(["--unset-all", key]);
         let out = output(&mut command)?;
         match out.status.code() {
             // 5 is a key that isn't set.
@@ -835,6 +841,70 @@ impl Backend for Shell {
             failure,
         })
     }
+
+    fn git_version(&self) -> Option<String> {
+        version()
+    }
+
+    fn git_dir_at(&self, path: &Path) -> Result<PathBuf, BackendError> {
+        Ok(git_dir_at(path)?)
+    }
+
+    fn system_attributes_var(&self) -> Option<String> {
+        system_attributes_var(&self.cwd)
+    }
+
+    fn remote_exists(&self, name: &str) -> bool {
+        remote::exists(&self.cwd, name)
+    }
+
+    fn remote_tags(&self, remote: &str) -> Result<String, BackendError> {
+        remote::ls_tags(&self.cwd, remote)
+    }
+
+    fn fetch(&self, remotes: &[String]) -> Result<(), BackendError> {
+        remote::fetch(&self.cwd, remotes)
+    }
+
+    fn clone_repository(
+        &self,
+        config: &[&str],
+        args: &[String],
+    ) -> Result<ExitStatus, BackendError> {
+        remote::clone(&self.cwd, config, args)
+    }
+
+    fn submodule_foreach(&self, command: &str) -> Result<ExitStatus, BackendError> {
+        remote::submodule_foreach(&self.cwd, command)
+    }
+
+    fn fast_export(
+        &self,
+        include: &[OsString],
+        exclude: &[OsString],
+    ) -> Result<(Child, GitCommand), BackendError> {
+        fast::export(&self.cwd, include, exclude)
+    }
+
+    fn fast_import(&self, marks: Option<&Path>) -> Result<(Child, GitCommand), BackendError> {
+        fast::import(&self.cwd, marks)
+    }
+
+    fn checkout_head(&self) -> Result<(), BackendError> {
+        index::checkout_head(&self.cwd)
+    }
+
+    fn add(&self, paths: &[OsString]) -> Result<(), BackendError> {
+        index::add(&self.cwd, paths)
+    }
+
+    fn has_staged_changes(&self, paths: &[OsString]) -> Result<bool, BackendError> {
+        index::has_staged_changes(&self.cwd, paths)
+    }
+
+    fn commit_only(&self, message: &OsStr, paths: &[OsString]) -> Result<(), BackendError> {
+        index::commit_only(&self.cwd, message, paths)
+    }
 }
 
 /// Parse a line of `git rev-list --objects`: an ID, and for a tree or a
@@ -912,7 +982,7 @@ fn rev_parse_bool(cwd: &Path, flag: &str) -> Option<bool> {
 }
 
 /// What `git version` prints, or `None` if Git can't be run.
-pub(crate) fn version() -> Option<String> {
+fn version() -> Option<String> {
     let out = Command::new("git").arg("version").output().ok()?;
     if !out.status.success() {
         return None;
@@ -922,7 +992,7 @@ pub(crate) fn version() -> Option<String> {
 
 /// The absolute Git directory of the repository that `path` is in, with
 /// `GIT_*` variables cleared.
-pub(crate) fn git_dir_at(path: &Path) -> Result<PathBuf, CommandError> {
+fn git_dir_at(path: &Path) -> Result<PathBuf, CommandError> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -939,17 +1009,10 @@ pub(crate) fn git_dir_at(path: &Path) -> Result<PathBuf, CommandError> {
     ))
 }
 
-/// The common Git directory of the repository `cwd` is in, as
-/// `git rev-parse --git-common-dir` prints it, which may be relative to
-/// `cwd`.
-pub(crate) fn common_dir(cwd: &Path) -> Result<PathBuf, CommandError> {
-    run_git(cwd, &["rev-parse", "--git-common-dir"]).map(PathBuf::from)
-}
-
 /// What `git var GIT_ATTR_SYSTEM` prints, the path of the system
 /// attributes file. `None` where Git is older than 2.42 and has no such
 /// variable.
-pub(crate) fn system_attributes_var(cwd: &Path) -> Option<String> {
+fn system_attributes_var(cwd: &Path) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -962,20 +1025,19 @@ pub(crate) fn system_attributes_var(cwd: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The value of `key` in the config file that `file` names, a scope
-/// flag such as `--global` or `--file=<path>`, read from `cwd`.
+/// The value of `key` in the config file that `file` names, an option
+/// of `git config` such as `--global` or `--file=<path>`, read from
+/// `cwd`.
 ///
 /// `None` if the key isn't set or the file can't be read.
-pub(crate) fn config_get_in(
-    cwd: &Path,
-    file: &str,
-    key: &str,
-) -> Result<Option<String>, CommandError> {
+fn config_get_in(cwd: &Path, file: &OsStr, key: &str) -> Result<Option<String>, CommandError> {
     let mut command = Command::new("git");
     command
         .arg("-C")
         .arg(cwd)
-        .args(["config", "--includes", file, "--get", key]);
+        .args(["config", "--includes"])
+        .arg(file)
+        .args(["--get", key]);
     let out = output(&mut command)?;
     match out.status.code() {
         Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
@@ -989,7 +1051,7 @@ pub(crate) fn config_get_in(
 }
 
 /// Run `git config <args>` in `cwd`, whatever its exit code.
-pub(crate) fn config_command<S: AsRef<OsStr>>(
+fn config_command<S: AsRef<OsStr>>(
     cwd: &Path,
     args: &[S],
 ) -> Result<std::process::Output, CommandError> {

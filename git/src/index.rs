@@ -1,11 +1,32 @@
 //! The index and the working tree: listing, comparing, and updating them.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::{BackendError, CommandFailure, Repo};
 
-pub use crate::backend::shell::index::{add, checkout_head, commit_only, has_staged_changes};
+/// Check out `HEAD` over the working tree and the index, which discards
+/// the changes to tracked files.
+pub fn checkout_head(repo: &Repo) -> Result<(), BackendError> {
+    repo.backend().checkout_head()
+}
+
+/// Stage `paths`. Git's messages go to stderr, so a failure has only the
+/// exit code.
+pub fn add(repo: &Repo, paths: &[OsString]) -> Result<(), BackendError> {
+    repo.backend().add(paths)
+}
+
+/// Whether the index differs from `HEAD` in any of `paths`.
+pub fn has_staged_changes(repo: &Repo, paths: &[OsString]) -> Result<bool, BackendError> {
+    repo.backend().has_staged_changes(paths)
+}
+
+/// Commit `paths` as they are in the working tree, with `message`, and
+/// leave anything else that is staged as it is.
+pub fn commit_only(repo: &Repo, message: &OsStr, paths: &[OsString]) -> Result<(), BackendError> {
+    repo.backend().commit_only(message, paths)
+}
 
 /// The paths in the index, or only those `pathspec` matches, relative to
 /// the directory `repo` was opened for.

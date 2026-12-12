@@ -11,15 +11,16 @@
 //! the config and read it back.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::process::Output;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::backend::Backend;
 use crate::{BackendError, Error, Repo};
 
 /// Which config file `git config` operates on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConfigScope {
     /// `~/.gitconfig` (or `~/.config/git/config`). The default for upstream
     /// `git lfs install`.
@@ -28,14 +29,26 @@ pub enum ConfigScope {
     Local,
     /// `/etc/gitconfig`. Usually requires root.
     System,
+    /// The current worktree's `config.worktree`, where
+    /// `extensions.worktreeConfig` is set.
+    Worktree,
+    /// Another file.
+    File(PathBuf),
 }
 
 impl ConfigScope {
-    pub(crate) fn flag(self) -> &'static str {
+    /// The option of `git config` that picks this file.
+    pub(crate) fn arg(&self) -> OsString {
         match self {
-            Self::Global => "--global",
-            Self::Local => "--local",
-            Self::System => "--system",
+            Self::Global => "--global".into(),
+            Self::Local => "--local".into(),
+            Self::System => "--system".into(),
+            Self::Worktree => "--worktree".into(),
+            Self::File(path) => {
+                let mut arg = OsString::from("--file=");
+                arg.push(path);
+                arg
+            }
         }
     }
 }
@@ -50,7 +63,7 @@ impl ConfigScope {
 /// scope either.
 pub fn get(repo: &Repo, scope: ConfigScope, key: &str) -> Result<Option<String>, Error> {
     repo.backend()
-        .config_get(scope, key)
+        .config_get(&scope, key)
         .map_err(|source| Error::GetConfig {
             key: key.to_owned(),
             source,
@@ -84,7 +97,7 @@ pub fn env_bool(name: &str, default: bool) -> bool {
 /// has there.
 pub fn set(repo: &Repo, scope: ConfigScope, key: &str, value: &str) -> Result<(), Error> {
     repo.backend()
-        .config_set(scope, key, value)
+        .config_set(&scope, key, value)
         .map_err(|source| Error::SetConfig {
             key: key.to_owned(),
             source,
@@ -96,7 +109,7 @@ pub fn set(repo: &Repo, scope: ConfigScope, key: &str, value: &str) -> Result<()
 /// Returns `Ok(())` if the key wasn't set.
 pub fn unset(repo: &Repo, scope: ConfigScope, key: &str) -> Result<(), Error> {
     repo.backend()
-        .config_unset(scope, key)
+        .config_unset(&scope, key)
         .map_err(|source| Error::UnsetConfig {
             key: key.to_owned(),
             source,
@@ -417,26 +430,6 @@ pub(crate) fn parse_list_entries(bytes: &[u8]) -> ConfigList {
             None => (entry.to_owned(), String::new()),
         })
         .collect()
-}
-
-/// Read `key` from the config file that `file` names, an option of
-/// `git config` such as `--worktree` or `--file=<path>`.
-///
-/// Returns `Ok(None)` if the key isn't set or is invalid, or the file
-/// can't be read.
-pub fn get_in(cwd: &Path, file: &str, key: &str) -> Result<Option<String>, Error> {
-    crate::backend::shell::config_get_in(cwd, file, key).map_err(|source| Error::GetConfig {
-        key: key.to_owned(),
-        source: source.into(),
-    })
-}
-
-/// Run `git config <args>` and return its output, whatever its exit code.
-///
-/// For a caller that needs an option [`get`], [`set`] and [`unset`] don't
-/// have, such as `--file`. Errors only if Git can't be run.
-pub fn run<S: AsRef<std::ffi::OsStr>>(cwd: &Path, args: &[S]) -> Result<Output, BackendError> {
-    crate::backend::shell::config_command(cwd, args).map_err(Into::into)
 }
 
 /// Each key that matches the regular expression `pattern`, with its

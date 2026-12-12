@@ -25,7 +25,7 @@ const FILTER_KEYS: &[&str] = &[
 pub fn run(repo: &git_lfs_git::Repo) {
     warn_clashes(repo.config());
     println!("{}", crate::version());
-    println!("{}", git_version());
+    println!("{}", git_version(repo));
     println!();
 
     let git_dir = repo.git_dir().ok();
@@ -377,8 +377,8 @@ fn clean_paths(config: &Config, key: &str) -> Vec<String> {
         .collect()
 }
 
-fn git_version() -> String {
-    crate::git_version::output().unwrap_or_else(|| "git version unknown".to_owned())
+fn git_version(repo: &git_lfs_git::Repo) -> String {
+    crate::git_version::output(repo).unwrap_or_else(|| "git version unknown".to_owned())
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ fn export_has_signed_commits() -> bool {
 /// `exclude` doesn't, with its stdout and stderr piped.
 ///
 /// Returns the command too, for the error if it fails later.
-pub fn export(
+pub(super) fn export(
     cwd: &Path,
     include: &[OsString],
     exclude: &[OsString],
@@ -80,7 +80,10 @@ pub fn export(
 /// write its marks to `marks` if that's given.
 ///
 /// Returns the command too, for the error if it fails later.
-pub fn import(cwd: &Path, marks: Option<&Path>) -> Result<(Child, GitCommand), BackendError> {
+pub(super) fn import(
+    cwd: &Path,
+    marks: Option<&Path>,
+) -> Result<(Child, GitCommand), BackendError> {
     let mut command = Command::new("git");
     command
         .arg("-C")

@@ -1,13 +1,12 @@
 //! `git` commands that talk to remotes.
 
-use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 
 use crate::{BackendError, CommandError};
 
 /// Whether `name` is a configured remote.
-pub fn exists(cwd: &Path, name: &str) -> bool {
+pub(super) fn exists(cwd: &Path, name: &str) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -21,7 +20,7 @@ pub fn exists(cwd: &Path, name: &str) -> bool {
 ///
 /// An annotated tag has a second line, whose name ends in `^{}` and whose
 /// ID is the commit.
-pub fn ls_tags(cwd: &Path, remote: &str) -> Result<String, BackendError> {
+pub(super) fn ls_tags(cwd: &Path, remote: &str) -> Result<String, BackendError> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -32,7 +31,7 @@ pub fn ls_tags(cwd: &Path, remote: &str) -> Result<String, BackendError> {
 }
 
 /// Run `git fetch` for each of `remotes`.
-pub fn fetch(cwd: &Path, remotes: &[String]) -> Result<(), BackendError> {
+pub(super) fn fetch(cwd: &Path, remotes: &[String]) -> Result<(), BackendError> {
     let mut command = Command::new("git");
     command.arg("-C").arg(cwd).arg("fetch");
     if remotes.len() > 1 {
@@ -45,10 +44,10 @@ pub fn fetch(cwd: &Path, remotes: &[String]) -> Result<(), BackendError> {
 
 /// Run `git clone <args>` in `cwd`, with each of `config` set through
 /// `-c`, and Git's output going to ours.
-pub fn clone<S: AsRef<OsStr>>(
+pub(super) fn clone(
     cwd: &Path,
     config: &[&str],
-    args: &[S],
+    args: &[String],
 ) -> Result<ExitStatus, BackendError> {
     let mut command = Command::new("git");
     command.current_dir(cwd);
@@ -63,7 +62,7 @@ pub fn clone<S: AsRef<OsStr>>(
 
 /// Run `command` in each submodule of the repository at `cwd`, and in
 /// theirs, with the output going to ours.
-pub fn submodule_foreach(cwd: &Path, command: &str) -> Result<ExitStatus, BackendError> {
+pub(super) fn submodule_foreach(cwd: &Path, command: &str) -> Result<ExitStatus, BackendError> {
     let mut git = Command::new("git");
     git.current_dir(cwd)
         .args(["submodule", "foreach", "--recursive", command]);

@@ -8,6 +8,7 @@ use std::error::Error as _;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
 use std::sync::Arc;
 
 use gix::error::{Class, ResultExt as _};
@@ -25,7 +26,7 @@ use crate::object::TreeEntry;
 use crate::refs::{Ref, WorktreeEntry};
 use crate::repo::Layout;
 use crate::rev_list::{Limits, RevListEntry};
-use crate::{BackendError, Error, GixError, Unsupported};
+use crate::{BackendError, Error, GitCommand, GixError, Unsupported};
 
 /// Git's message where there's no working tree.
 const NO_WORK_TREE: &str = "fatal: this operation must be run in a work tree";
@@ -270,8 +271,8 @@ impl Backend for Gitoxide {
         Ok(refs::remotes(&self.repo.to_thread_local()))
     }
 
-    fn config_get(&self, scope: ConfigScope, key: &str) -> Result<Option<String>, BackendError> {
-        if scope != ConfigScope::Local {
+    fn config_get(&self, scope: &ConfigScope, key: &str) -> Result<Option<String>, BackendError> {
+        if *scope != ConfigScope::Local {
             return self.shell.config_get(scope, key);
         }
         let value = config::local_value(&self.layout.common_dir, key);
@@ -280,11 +281,11 @@ impl Backend for Gitoxide {
         })
     }
 
-    fn config_set(&self, scope: ConfigScope, key: &str, value: &str) -> Result<(), BackendError> {
+    fn config_set(&self, scope: &ConfigScope, key: &str, value: &str) -> Result<(), BackendError> {
         self.shell.config_set(scope, key, value)
     }
 
-    fn config_unset(&self, scope: ConfigScope, key: &str) -> Result<(), BackendError> {
+    fn config_unset(&self, scope: &ConfigScope, key: &str) -> Result<(), BackendError> {
         self.shell.config_unset(scope, key)
     }
 
@@ -476,6 +477,70 @@ impl Backend for Gitoxide {
         side: DiffSide,
     ) -> Result<LogPointers, BackendError> {
         self.shell.log_pointers(revs, since, first_parent, side)
+    }
+
+    fn git_version(&self) -> Option<String> {
+        self.shell.git_version()
+    }
+
+    fn git_dir_at(&self, path: &Path) -> Result<PathBuf, BackendError> {
+        self.shell.git_dir_at(path)
+    }
+
+    fn system_attributes_var(&self) -> Option<String> {
+        self.shell.system_attributes_var()
+    }
+
+    fn remote_exists(&self, name: &str) -> bool {
+        self.shell.remote_exists(name)
+    }
+
+    fn remote_tags(&self, remote: &str) -> Result<String, BackendError> {
+        self.shell.remote_tags(remote)
+    }
+
+    fn fetch(&self, remotes: &[String]) -> Result<(), BackendError> {
+        self.shell.fetch(remotes)
+    }
+
+    fn clone_repository(
+        &self,
+        config: &[&str],
+        args: &[String],
+    ) -> Result<ExitStatus, BackendError> {
+        self.shell.clone_repository(config, args)
+    }
+
+    fn submodule_foreach(&self, command: &str) -> Result<ExitStatus, BackendError> {
+        self.shell.submodule_foreach(command)
+    }
+
+    fn fast_export(
+        &self,
+        include: &[OsString],
+        exclude: &[OsString],
+    ) -> Result<(Child, GitCommand), BackendError> {
+        self.shell.fast_export(include, exclude)
+    }
+
+    fn fast_import(&self, marks: Option<&Path>) -> Result<(Child, GitCommand), BackendError> {
+        self.shell.fast_import(marks)
+    }
+
+    fn checkout_head(&self) -> Result<(), BackendError> {
+        self.shell.checkout_head()
+    }
+
+    fn add(&self, paths: &[OsString]) -> Result<(), BackendError> {
+        self.shell.add(paths)
+    }
+
+    fn has_staged_changes(&self, paths: &[OsString]) -> Result<bool, BackendError> {
+        self.shell.has_staged_changes(paths)
+    }
+
+    fn commit_only(&self, message: &OsStr, paths: &[OsString]) -> Result<(), BackendError> {
+        self.shell.commit_only(message, paths)
     }
 }
 

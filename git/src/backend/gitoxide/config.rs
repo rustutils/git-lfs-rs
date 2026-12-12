@@ -230,8 +230,8 @@ mod tests {
                 "nosection",
             ] {
                 assert_eq!(
-                    gitoxide.config_get(ConfigScope::Local, key).unwrap(),
-                    shell.config_get(ConfigScope::Local, key).unwrap(),
+                    gitoxide.config_get(&ConfigScope::Local, key).unwrap(),
+                    shell.config_get(&ConfigScope::Local, key).unwrap(),
                     "{key} {when}"
                 );
             }
@@ -239,7 +239,7 @@ mod tests {
         check("at first");
         // Read again, not from what was opened.
         gitoxide
-            .config_set(ConfigScope::Local, "lfs.repositoryformatversion", "1")
+            .config_set(&ConfigScope::Local, "lfs.repositoryformatversion", "1")
             .unwrap();
         check("after a change");
     }

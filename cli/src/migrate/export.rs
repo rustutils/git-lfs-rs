@@ -11,7 +11,7 @@
 
 use git_lfs_git::attr::PathPatterns;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use git_lfs_store::Store;
 
@@ -39,7 +39,7 @@ pub fn export(repo: &git_lfs_git::Repo, opts: &ExportOptions) -> Result<Stats, M
         return Err(MigrateError::ExportNeedsInclude);
     }
     if let Some(remote) = opts.remote.as_deref()
-        && !remote_exists(repo.cwd(), remote)
+        && !remote_exists(repo, remote)
     {
         return Err(MigrateError::InvalidRemote(remote.to_owned()));
     }
@@ -129,8 +129,8 @@ fn prune_unreferenced(repo: &git_lfs_git::Repo, store: &Store) -> Result<(), Mig
 }
 
 /// Whether `remote` is a configured remote.
-pub(super) fn remote_exists(cwd: &Path, remote: &str) -> bool {
-    git_lfs_git::remote::exists(cwd, remote)
+pub(super) fn remote_exists(repo: &git_lfs_git::Repo, remote: &str) -> bool {
+    git_lfs_git::remote::exists(repo, remote)
 }
 
 /// The `.gitattributes` lines to add and to remove for export.

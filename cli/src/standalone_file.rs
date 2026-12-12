@@ -198,7 +198,7 @@ impl Handler {
         let remote_path = url
             .to_file_path()
             .map_err(|()| HandlerError::InvalidUrl(url.clone()))?;
-        let git_dir = git_dir_at(&remote_path)?;
+        let git_dir = git_dir_at(repo, &remote_path)?;
         log::trace!(
             "using {:?} as remote git directory",
             git_dir.display().to_string()
@@ -283,14 +283,14 @@ fn file_url(repo: &git_lfs_git::Repo, remote: &str, operation: &str) -> Option<u
 /// The git directory of the repository at `path`, which may be a working
 /// tree, its `.git` directory, or a bare repository.
 ///
-/// `GIT_*` variables are cleared, so they can't point git elsewhere.
-fn git_dir_at(path: &Path) -> Result<PathBuf, HandlerError> {
+/// `GIT_*` variables are cleared, so they can't point Git at `repo`.
+fn git_dir_at(repo: &git_lfs_git::Repo, path: &Path) -> Result<PathBuf, HandlerError> {
     let path = if path.file_name().is_some_and(|n| n == ".git") {
         path.parent().unwrap_or(path)
     } else {
         path
     };
-    git_lfs_git::repo::git_dir_at(path).map_err(HandlerError::GitDir)
+    git_lfs_git::repo::git_dir_at(repo, path).map_err(HandlerError::GitDir)
 }
 
 /// Hard-link `src` to `dest`, or copy it if that fails, creating the

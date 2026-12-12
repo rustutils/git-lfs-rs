@@ -63,7 +63,7 @@ struct DecodedArgs {
     exclude: Vec<String>,
 }
 
-pub fn run(cwd: &Path, raw_args: &[String]) -> Result<(), CloneError> {
+pub fn run(repo: &git_lfs_git::Repo, raw_args: &[String]) -> Result<(), CloneError> {
     let decoded = decode_args(raw_args);
 
     if decoded.positional.is_empty() {
@@ -82,12 +82,12 @@ pub fn run(cwd: &Path, raw_args: &[String]) -> Result<(), CloneError> {
         "filter.lfs.process=",
         "filter.lfs.required=false",
     ];
-    let status = git_lfs_git::remote::clone(cwd, &no_filters, &decoded.forward)?;
+    let status = git_lfs_git::remote::clone(repo, &no_filters, &decoded.forward)?;
     if !status.success() {
         return Err(CloneError::CloneFailed(status.code().unwrap_or(1)));
     }
 
-    let clonedir = derive_clone_dir(cwd, &decoded.positional)?;
+    let clonedir = derive_clone_dir(repo.cwd(), &decoded.positional)?;
     // Like upstream, work from inside the clone. Child processes, such as
     // a custom transfer adapter for a local remote, start there too.
     std::env::set_current_dir(&clonedir).map_err(FileError::at(FileAction::Enter, &clonedir))?;
@@ -125,7 +125,7 @@ pub fn run(cwd: &Path, raw_args: &[String]) -> Result<(), CloneError> {
             if decoded.recurse_submodules {
                 // Git passes the `-c` options on to submodules, so they
                 // have pointer files too.
-                let status = git_lfs_git::remote::submodule_foreach(&clonedir, "git lfs pull")?;
+                let status = git_lfs_git::remote::submodule_foreach(repo, "git lfs pull")?;
                 if !status.success() {
                     return Err(CloneError::Submodules(status.code().unwrap_or(1)));
                 }

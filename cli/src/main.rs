@@ -499,7 +499,7 @@ fn dispatch(cmd: Command) -> Result<u8, Box<dyn std::error::Error>> {
             skip_smudge,
             manual,
         }) => {
-            if let Err(msg) = git_version::require() {
+            if let Err(msg) = git_version::require(repo) {
                 eprintln!("{msg}");
                 return Ok(2);
             }
@@ -601,7 +601,7 @@ fn dispatch(cmd: Command) -> Result<u8, Box<dyn std::error::Error>> {
             }
         }
         Command::Clone(CloneArgs { args }) => {
-            match clone::run(&cwd, &args) {
+            match clone::run(repo, &args) {
                 Ok(()) => {}
                 // Upstream exits 2 with this, after the submodules'
                 // own errors.

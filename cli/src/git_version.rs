@@ -17,8 +17,8 @@ impl fmt::Display for Version {
 
 /// The output of `git version`, such as `git version 2.39.5`, or `None` if
 /// Git can't be run.
-pub fn output() -> Option<String> {
-    git_lfs_git::repo::git_version()
+pub fn output(repo: &git_lfs_git::Repo) -> Option<String> {
+    git_lfs_git::repo::git_version(repo)
 }
 
 /// The version in `git version`'s output.
@@ -41,8 +41,8 @@ pub fn parse(output: &str) -> Option<Version> {
 ///
 /// A version that can't be parsed passes, so an unusual build of Git isn't
 /// refused.
-pub fn require() -> Result<(), VersionError> {
-    let Some(output) = output() else {
+pub fn require(repo: &git_lfs_git::Repo) -> Result<(), VersionError> {
+    let Some(output) = output(repo) else {
         return Err(VersionError::Unknown);
     };
     match parse(&output) {

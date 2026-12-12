@@ -35,10 +35,9 @@ pub fn run_pipeline(
     marks_path: Option<&Path>,
 ) -> Result<Stats, MigrateError> {
     transform_opts.repo = Some(repo.clone());
-    let cwd = repo.cwd();
-    let (mut export, export_cmd) = git_lfs_git::fast::export(cwd, include_refs, exclude_refs)
+    let (mut export, export_cmd) = git_lfs_git::fast::export(repo, include_refs, exclude_refs)
         .map_err(MigrateError::step(Step::ReadHistory))?;
-    let (mut import, import_cmd) = git_lfs_git::fast::import(cwd, marks_path)
+    let (mut import, import_cmd) = git_lfs_git::fast::import(repo, marks_path)
         .map_err(MigrateError::step(Step::WriteHistory))?;
 
     let export_stdout = export.stdout.take().expect("piped");
@@ -125,11 +124,10 @@ fn drain_stderr<R: Read + Send + 'static>(label: &'static str, r: R) -> thread::
 /// This overwrites uncommitted changes to tracked files. Does nothing in
 /// a bare repository or with no HEAD.
 pub fn refresh_working_tree(repo: &git_lfs_git::Repo) -> Result<(), MigrateError> {
-    let cwd = repo.cwd();
     if repo.is_bare() || !git_lfs_git::refs::head_exists(repo)? {
         return Ok(());
     }
-    git_lfs_git::index::checkout_head(cwd).map_err(MigrateError::step(Step::CheckOut))?;
+    git_lfs_git::index::checkout_head(repo).map_err(MigrateError::step(Step::CheckOut))?;
     super::step_done("Checkout");
     Ok(())
 }

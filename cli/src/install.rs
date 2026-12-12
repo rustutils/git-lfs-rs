@@ -2,6 +2,8 @@
 //! config and Git hooks.
 
 use crate::error::{FileAction, FileError};
+use git_lfs_git::CommandFailure;
+use git_lfs_git::config::{self, ConfigScope};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,17 @@ impl InstallScope {
             Self::Local => "--local".into(),
             Self::Worktree => "--worktree".into(),
             Self::File(p) => format!("--file={}", p.display()),
+        }
+    }
+
+    /// The config file this scope names.
+    fn config_scope(&self) -> ConfigScope {
+        match self {
+            Self::Global => ConfigScope::Global,
+            Self::System => ConfigScope::System,
+            Self::Local => ConfigScope::Local,
+            Self::Worktree => ConfigScope::Worktree,
+            Self::File(p) => ConfigScope::File(p.clone()),
         }
     }
 
@@ -146,9 +159,6 @@ pub enum InstallError {
     /// [`print_hook_conflict`] prints it.
     #[error("hook {hook:?} already exists with different contents")]
     HookConflict { hook: String, existing: String },
-    /// `git config` couldn't be run.
-    #[error("can't write the Git config")]
-    Config(#[source] git_lfs_git::BackendError),
     /// A `git config` write failed.
     ///
     /// For example, `--worktree` without `extensions.worktreeConfig`, or
@@ -163,7 +173,7 @@ pub enum InstallError {
 /// Writes the filter settings, then the hooks unless `skip_repo` is set
 /// or there's no repository.
 pub fn install(repo: &git_lfs_git::Repo, opts: &InstallOptions) -> Result<(), InstallError> {
-    set_filter_config(repo.cwd(), opts)?;
+    set_filter_config(repo, opts)?;
 
     let in_repo = repo.exists();
     let install_hooks_too = !opts.skip_repo && (opts.scope.is_repo_scope() || in_repo);
@@ -173,14 +183,14 @@ pub fn install(repo: &git_lfs_git::Repo, opts: &InstallOptions) -> Result<(), In
     Ok(())
 }
 
-fn set_filter_config(cwd: &Path, opts: &InstallOptions) -> Result<(), InstallError> {
+fn set_filter_config(repo: &git_lfs_git::Repo, opts: &InstallOptions) -> Result<(), InstallError> {
     let keys = if opts.skip_smudge {
         FILTER_KEYS_SKIP_SMUDGE
     } else {
         FILTER_KEYS
     };
     for (key, wanted) in keys {
-        let current = scoped_get(cwd, &opts.scope, key)?;
+        let current = scoped_get(repo, &opts.scope, key)?;
         let needs_set = match current.as_deref() {
             None | Some("") => true,
             Some(v) if v == *wanted => false,
@@ -194,7 +204,7 @@ fn set_filter_config(cwd: &Path, opts: &InstallOptions) -> Result<(), InstallErr
             }
         };
         if needs_set {
-            scoped_set(cwd, &opts.scope, key, wanted)?;
+            scoped_set(repo, &opts.scope, key, wanted)?;
         }
     }
     Ok(())
@@ -204,49 +214,47 @@ fn set_filter_config(cwd: &Path, opts: &InstallOptions) -> Result<(), InstallErr
 ///
 /// Returns `Ok(None)` if the key isn't set or the file can't be read.
 fn scoped_get(
-    cwd: &Path,
+    repo: &git_lfs_git::Repo,
     scope: &InstallScope,
     key: &str,
 ) -> Result<Option<String>, git_lfs_git::Error> {
-    git_lfs_git::config::get_in(cwd, &scope.config_arg(), key)
+    config::get(repo, scope.config_scope(), key)
 }
 
 /// Set `key` in the config file `scope` names.
 ///
-/// `--replace-all` turns a key with several values into one, as
-/// t-install.sh checks for `--force`.
+/// Every value the key has there is replaced, which turns a key with
+/// several values into one, as t-install.sh checks for `--force`.
 fn scoped_set(
-    cwd: &Path,
+    repo: &git_lfs_git::Repo,
     scope: &InstallScope,
     key: &str,
     value: &str,
 ) -> Result<(), InstallError> {
-    scoped_write(cwd, scope, &["--replace-all", key, value], &[0])
+    config::set(repo, scope.config_scope(), key, value)
+        .map_err(|e| write_failed(e, scope, &["--replace-all", key, value]))
 }
 
-fn scoped_unset(cwd: &Path, scope: &InstallScope, key: &str) -> Result<(), InstallError> {
-    // 5 means the key wasn't set.
-    scoped_write(cwd, scope, &["--unset-all", key], &[0, 5])
-}
-
-/// Run `git config <scope> <rest>`, which must exit with one of `ok`.
-fn scoped_write(
-    cwd: &Path,
+/// Unset `key` in the config file `scope` names, if it's set.
+fn scoped_unset(
+    repo: &git_lfs_git::Repo,
     scope: &InstallScope,
-    rest: &[&str],
-    ok: &[i32],
+    key: &str,
 ) -> Result<(), InstallError> {
-    let mut args = vec![scope.config_arg()];
+    config::unset(repo, scope.config_scope(), key)
+        .map_err(|e| write_failed(e, scope, &["--unset-all", key]))
+}
+
+/// Upstream's error for `git config <scope> <rest>` failing, if it ran.
+fn write_failed(e: git_lfs_git::Error, scope: &InstallScope, rest: &[&str]) -> InstallError {
+    let Some(CommandFailure::Exited { stderr, .. }) = e.failure() else {
+        return InstallError::Git(e);
+    };
+    let mut args = vec!["config".to_owned(), scope.config_arg()];
     args.extend(rest.iter().map(|arg| (*arg).to_owned()));
-    let out = git_lfs_git::config::run(cwd, &args).map_err(InstallError::Config)?;
-    if out.status.code().is_some_and(|code| ok.contains(&code)) {
-        Ok(())
-    } else {
-        args.insert(0, "config".to_owned());
-        Err(InstallError::ConfigCommandFailed {
-            args,
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        })
+    InstallError::ConfigCommandFailed {
+        args,
+        stderr: stderr.clone(),
     }
 }
 
@@ -493,7 +501,7 @@ pub fn uninstall(repo: &git_lfs_git::Repo, opts: &UninstallOptions) -> Result<bo
     // A config that can't be changed is a warning, and the hooks are
     // still removed, as in upstream.
     if !opts.hooks_only {
-        match unset_filter_config(repo.cwd(), opts) {
+        match unset_filter_config(repo, opts) {
             Ok(()) => {}
             Err(e @ InstallError::ConfigCommandFailed { .. }) => println!("warning: {e}"),
             Err(e) => return Err(e),
@@ -511,10 +519,13 @@ pub fn uninstall(repo: &git_lfs_git::Repo, opts: &UninstallOptions) -> Result<bo
 
 /// Unset each filter key, going on past a failure, and return the first
 /// error.
-fn unset_filter_config(cwd: &Path, opts: &UninstallOptions) -> Result<(), InstallError> {
+fn unset_filter_config(
+    repo: &git_lfs_git::Repo,
+    opts: &UninstallOptions,
+) -> Result<(), InstallError> {
     let mut first_error = None;
     for (key, _) in FILTER_KEYS {
-        if let Err(e) = scoped_unset(cwd, &opts.scope, key) {
+        if let Err(e) = scoped_unset(repo, &opts.scope, key) {
             first_error.get_or_insert(e);
         }
     }

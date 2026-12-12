@@ -215,16 +215,16 @@ impl Repo {
 
 /// What `git version` prints, such as `git version 2.39.5`, or `None` if
 /// Git can't be run.
-pub fn git_version() -> Option<String> {
-    crate::backend::shell::version()
+pub fn git_version(repo: &Repo) -> Option<String> {
+    repo.backend().git_version()
 }
 
-/// The Git directory of the repository that `path` is in, as an absolute
-/// path.
+/// The Git directory of another repository, the one that `path` is in, as
+/// an absolute path.
 ///
-/// `GIT_*` variables are cleared, so they can't point Git elsewhere.
-pub fn git_dir_at(path: &Path) -> Result<PathBuf, BackendError> {
-    crate::backend::shell::git_dir_at(path).map_err(Into::into)
+/// `GIT_*` variables are cleared, so they can't point Git at `repo`.
+pub fn git_dir_at(repo: &Repo, path: &Path) -> Result<PathBuf, BackendError> {
+    repo.backend().git_dir_at(path)
 }
 
 #[cfg(test)]

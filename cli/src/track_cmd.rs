@@ -106,7 +106,7 @@ pub fn run(args: Args<'_>) -> Result<u8, TrackCommandError> {
         .repo
         .work_tree()
         .ok()
-        .and_then(|root| git_lfs_git::attr::list_lfs_patterns(root, args.repo.config()).ok())
+        .and_then(|root| git_lfs_git::attr::list_lfs_patterns(args.repo, root).ok())
     {
         Some(listing) => listing
             .tracked()
@@ -264,7 +264,10 @@ pub fn run(args: Args<'_>) -> Result<u8, TrackCommandError> {
             LockableMode::Yes => {
                 let attrs = match &mut attrs {
                     Some(attrs) => attrs,
-                    None => attrs.insert(git_lfs_git::AttrSet::from_workdir(args.repo.cwd())?),
+                    None => attrs.insert(git_lfs_git::AttrSet::from_workdir(
+                        args.repo,
+                        args.repo.cwd(),
+                    )?),
                 };
                 let held = held.get_or_insert_with(|| HeldLocks::load(args.repo));
                 lockable::apply_modes(args.repo.cwd(), matches, attrs, held)?;
@@ -292,7 +295,7 @@ pub fn run(args: Args<'_>) -> Result<u8, TrackCommandError> {
 
 /// List the tracked and excluded patterns, for `track` with no patterns.
 fn list(repo: &git_lfs_git::Repo, json: bool, no_excluded: bool) -> Result<u8, TrackCommandError> {
-    let listing = git_lfs_git::attr::list_lfs_patterns(repo.cwd(), repo.config())?;
+    let listing = git_lfs_git::attr::list_lfs_patterns(repo, repo.cwd())?;
     if json {
         // t-track.sh compares this with upstream's output, so the key
         // order and single-space indent matter.
