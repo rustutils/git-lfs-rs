@@ -296,6 +296,8 @@ pub enum Unsupported {
     Config,
     /// Something gix reports it doesn't support.
     Repository,
+    /// An environment variable gix doesn't read as Git does.
+    Variable(&'static str),
     /// An operation the gitoxide backend doesn't have, such as writing
     /// objects.
     Operation(&'static str),
@@ -312,6 +314,7 @@ impl fmt::Display for Unsupported {
             Self::PartialClone => "fetching objects in a partial clone",
             Self::Config => "this config",
             Self::Repository => "this repository",
+            Self::Variable(name) => name,
             Self::Operation(what) => what,
         })
     }

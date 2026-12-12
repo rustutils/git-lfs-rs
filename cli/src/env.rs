@@ -26,6 +26,11 @@ pub fn run(repo: &git_lfs_git::Repo) {
     warn_clashes(repo.config());
     println!("{}", crate::version());
     println!("{}", git_version(repo));
+    // Upstream has only `git`, so its output has no such line.
+    let backend = git_lfs_git::GitBackend::of(repo.config());
+    if backend != git_lfs_git::GitBackend::Git {
+        println!("GitBackend={}", backend.name());
+    }
     println!();
 
     let git_dir = repo.git_dir().ok();

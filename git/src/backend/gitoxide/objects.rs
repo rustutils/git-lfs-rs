@@ -83,12 +83,13 @@ fn read(
 pub(super) struct Headers {
     repo: gix::Repository,
     promisor: bool,
-    shell: Shell,
+    /// The backend to fall back to, if there is one.
+    shell: Option<Shell>,
     fallback: Option<Box<dyn HeaderReader>>,
 }
 
 impl Headers {
-    pub(super) fn new(repo: gix::Repository, promisor: bool, shell: Shell) -> Self {
+    pub(super) fn new(repo: gix::Repository, promisor: bool, shell: Option<Shell>) -> Self {
         Self {
             repo,
             promisor,
@@ -103,10 +104,13 @@ impl HeaderReader for Headers {
         match header(&self.repo, self.promisor, name) {
             Ok(header) => Ok(header),
             Err(e) => {
+                let Some(shell) = &self.shell else {
+                    return Err(e.into());
+                };
                 trace_fallback("cat-file --batch-check", &e);
                 let fallback = match &mut self.fallback {
                     Some(fallback) => fallback,
-                    fallback => fallback.insert(self.shell.header_reader()?),
+                    fallback => fallback.insert(shell.header_reader()?),
                 };
                 fallback.header(name)
             }
@@ -118,12 +122,13 @@ impl HeaderReader for Headers {
 pub(super) struct Objects {
     repo: gix::Repository,
     promisor: bool,
-    shell: Shell,
+    /// The backend to fall back to, if there is one.
+    shell: Option<Shell>,
     fallback: Option<Box<dyn ObjectReader>>,
 }
 
 impl Objects {
-    pub(super) fn new(repo: gix::Repository, promisor: bool, shell: Shell) -> Self {
+    pub(super) fn new(repo: gix::Repository, promisor: bool, shell: Option<Shell>) -> Self {
         Self {
             repo,
             promisor,
@@ -142,10 +147,13 @@ impl ObjectReader for Objects {
         match read(&self.repo, self.promisor, name, limit) {
             Ok(content) => Ok(content),
             Err(e) => {
+                let Some(shell) = &self.shell else {
+                    return Err(e.into());
+                };
                 trace_fallback("cat-file --batch", &e);
                 let fallback = match &mut self.fallback {
                     Some(fallback) => fallback,
-                    fallback => fallback.insert(self.shell.object_reader()?),
+                    fallback => fallback.insert(shell.object_reader()?),
                 };
                 fallback.read(name, limit)
             }

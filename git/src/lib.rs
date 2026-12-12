@@ -48,6 +48,7 @@ pub mod trace;
 mod wildmatch;
 
 pub use attr::AttrSet;
+pub use backend::GitBackend;
 pub use config::{Config, ConfigScope};
 pub use error::{
     BackendError, CommandError, CommandFailure, Error, FileAction, FileError, GitCommand, GixError,

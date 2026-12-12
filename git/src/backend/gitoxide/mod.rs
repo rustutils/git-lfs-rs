@@ -16,6 +16,7 @@ use gix::error::{Class, ResultExt as _};
 mod config;
 mod diff_index;
 mod index;
+mod nogit;
 mod objects;
 mod refs;
 
@@ -26,22 +27,10 @@ use crate::object::TreeEntry;
 use crate::refs::{Ref, WorktreeEntry};
 use crate::repo::Layout;
 use crate::rev_list::{Limits, RevListEntry};
-use crate::{BackendError, Error, GitCommand, GixError, Unsupported};
+use crate::{BackendError, Error, GitBackend, GitCommand, GixError, Unsupported};
 
 /// Git's message where there's no working tree.
 const NO_WORK_TREE: &str = "fatal: this operation must be run in a work tree";
-
-/// gix's answer, or where gix failed, `git`'s.
-fn or_git<T>(
-    operation: &str,
-    gix: Result<T, GixError>,
-    git: impl FnOnce() -> Result<T, BackendError>,
-) -> Result<T, BackendError> {
-    gix.or_else(|e| {
-        trace_fallback(operation, &e);
-        git()
-    })
-}
 
 /// Say in the trace why `operation` goes to `git`.
 fn trace_fallback(operation: &str, error: &GixError) {
@@ -102,12 +91,80 @@ fn unsupported<T>(what: Unsupported) -> Result<T, GixError> {
     Err(GixError::unsupported(what))
 }
 
-/// Reads with gix, and hands everything else to [`Shell`].
+/// The backend for `cwd`, and the layout of the repository there, if
+/// [`GitBackend`] asks for gitoxide. `None` where the caller uses
+/// [`Shell`]: the setting asks for `git`, or gix can't open the
+/// repository and `git` may answer for it.
+pub(crate) fn open(cwd: &Path) -> Option<(Arc<dyn Backend>, Result<Layout, Error>)> {
+    let env = super::env_setting();
+    let from_env = env.as_deref().map(|v| super::choose(Some(v), None, |_| {}));
+    if from_env == Some(GitBackend::Git) {
+        return None;
+    }
+    match Gitoxide::open(cwd) {
+        Ok((mut gitoxide, layout)) => {
+            let setting = gitoxide
+                .repo
+                .to_thread_local()
+                .config_snapshot()
+                .string("lfs.gitBackend")
+                .map(|value| gix::bstr::ByteSlice::to_str_lossy(value.as_slice()).into_owned());
+            let backend =
+                from_env.unwrap_or_else(|| super::choose(None, setting.as_deref(), |_| {}));
+            gitoxide.falls_back = match backend {
+                GitBackend::Gitoxide => true,
+                GitBackend::GitoxideOnly => false,
+                _ => return None,
+            };
+            Some((Arc::new(gitoxide), Ok(layout)))
+        }
+        Err(refused) => {
+            let backend = from_env
+                .unwrap_or_else(|| super::choose(None, nogit::setting().as_deref(), |_| {}));
+            if backend != GitBackend::GitoxideOnly {
+                if backend == GitBackend::Gitoxide
+                    && let Refused::Unsupported(e) = &refused
+                {
+                    trace_fallback("open", e);
+                }
+                return None;
+            }
+            let layout = match refused {
+                Refused::NotARepository => Err(Error::NotARepository(NOT_A_REPOSITORY.to_owned())),
+                Refused::Unsupported(e) => Err(Error::FindRepository { source: e.into() }),
+            };
+            let backend = nogit::NoGit {
+                layout: layout.clone(),
+            };
+            Some((Arc::new(backend), layout))
+        }
+    }
+}
+
+/// Git's message outside a repository.
+const NOT_A_REPOSITORY: &str =
+    "fatal: not a git repository (or any of the parent directories): .git";
+
+/// Why gix didn't open a repository.
+#[derive(Debug)]
+enum Refused {
+    /// There's none.
+    NotARepository,
+    /// gix can't read it the way Git does.
+    Unsupported(GixError),
+}
+
+/// Reads with gix, and hands everything else to [`Shell`], or with
+/// `gitoxide-only`, refuses it.
 #[derive(Debug)]
 pub(crate) struct Gitoxide {
     repo: gix::ThreadSafeRepository,
     layout: Layout,
     shell: Shell,
+    /// Whether to run `git` where gix can't do something.
+    falls_back: bool,
+    /// The directory the backend is for, with symlinks resolved.
+    cwd: PathBuf,
     /// Whether this is a partial clone, where Git fetches a missing
     /// object, and gix doesn't.
     promisor: bool,
@@ -117,11 +174,13 @@ pub(crate) struct Gitoxide {
 }
 
 impl Gitoxide {
-    /// A backend for the repository containing `cwd`, and its layout.
+    /// A backend for the repository containing `cwd`, which hands what
+    /// gix can't do to `git`, and its layout.
     ///
-    /// `None` if gix can't open it, or it's a kind of repository gix
-    /// doesn't read the way Git does. The caller uses [`Shell`] then.
-    pub(crate) fn open(cwd: &Path) -> Option<(Self, Layout)> {
+    /// Refused if there's no repository, or it's a kind of repository gix
+    /// doesn't read the way Git does.
+    fn open(cwd: &Path) -> Result<(Self, Layout), Refused> {
+        let unsupported = |what| Err(Refused::Unsupported(GixError::unsupported(what)));
         // gix doesn't read these, so it would look in the wrong place.
         for name in [
             "GIT_OBJECT_DIRECTORY",
@@ -129,13 +188,11 @@ impl Gitoxide {
             "GIT_COMMON_DIR",
         ] {
             if std::env::var_os(name).is_some_and(|v| !v.is_empty()) {
-                log::trace!("gitoxide: {name} is set");
-                return None;
+                return unsupported(Unsupported::Variable(name));
             }
         }
         let Some(parameters) = config::parameters() else {
-            log::trace!("gitoxide: can't parse GIT_CONFIG_PARAMETERS");
-            return None;
+            return unsupported(Unsupported::Variable("GIT_CONFIG_PARAMETERS"));
         };
         let repo = match gix::ThreadSafeRepository::discover_with_environment_overrides_opts(
             cwd,
@@ -144,21 +201,28 @@ impl Gitoxide {
         ) {
             Ok(repo) => repo,
             Err(e) => {
-                log::trace!("gitoxide: can't open {}: {e}", cwd.display());
-                return None;
+                use gix::discover::upwards::Error::*;
+                return Err(
+                    match e.downcast_any_ref::<gix::discover::upwards::Error>() {
+                        Some(
+                            NoGitRepository { .. }
+                            | NoGitRepositoryWithinCeiling { .. }
+                            | NoGitRepositoryWithinFs { .. },
+                        ) => Refused::NotARepository,
+                        _ => Refused::Unsupported(classify(e)),
+                    },
+                );
             }
         };
         let local = repo.to_thread_local();
         // Git refuses a repository it doesn't trust, which gix would open
         // with part of its config.
         if local.git_dir_trust() != gix::sec::Trust::Full {
-            log::trace!("gitoxide: the repository isn't trusted");
-            return None;
+            return unsupported(Unsupported::Operation("a repository it doesn't trust"));
         }
         let refs = local.config_snapshot().string("extensions.refStorage");
         if refs.is_some_and(|value| !value.eq_ignore_ascii_case(b"files")) {
-            log::trace!("gitoxide: refs in another format than files");
-            return None;
+            return unsupported(Unsupported::Operation("refs in the reftable format"));
         }
         let real = |path: &Path| {
             let path = if path.is_absolute() {
@@ -173,8 +237,7 @@ impl Gitoxide {
         if let Some(root) = local.workdir()
             && !cwd.join(root).is_dir()
         {
-            log::trace!("gitoxide: no working tree at {}", root.display());
-            return None;
+            return unsupported(Unsupported::Operation("a working tree that doesn't exist"));
         }
         let git_dir = real(local.git_dir());
         // A linked worktree of a bare repository has a working tree,
@@ -210,12 +273,42 @@ impl Gitoxide {
                 .any(|name| config.boolean(&format!("remote.{name}.promisor")) == Some(true));
         let backend = Self {
             at_top: real(cwd) == top,
+            cwd: real(cwd),
             repo,
             layout: layout.clone(),
             shell: Shell::new(cwd, &top),
+            falls_back: true,
             promisor,
         };
-        Some((backend, layout))
+        Ok((backend, layout))
+    }
+}
+
+impl Gitoxide {
+    /// gix's answer, or where gix failed, `git`'s, if this falls back.
+    fn or_git<T>(
+        &self,
+        operation: &str,
+        gix: Result<T, GixError>,
+        git: impl FnOnce() -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        gix.or_else(|e| {
+            if !self.falls_back {
+                return Err(e.into());
+            }
+            trace_fallback(operation, &e);
+            git()
+        })
+    }
+
+    /// The backend that runs `git`, for `what`, which gix can't do.
+    /// Refused if this doesn't fall back.
+    fn git(&self, what: &'static str) -> Result<&Shell, BackendError> {
+        if self.falls_back {
+            Ok(&self.shell)
+        } else {
+            Err(GixError::unsupported(Unsupported::Operation(what)).into())
+        }
     }
 }
 
@@ -225,15 +318,31 @@ impl Backend for Gitoxide {
     }
 
     fn inside_work_tree(&self) -> Option<bool> {
-        self.shell.inside_work_tree()
+        Some(
+            self.layout
+                .work_tree
+                .as_ref()
+                .is_ok_and(|root| self.cwd.starts_with(root)),
+        )
     }
 
     fn inside_git_dir(&self) -> Option<bool> {
-        self.shell.inside_git_dir()
+        Some(self.cwd.starts_with(&self.layout.git_dir))
     }
 
     fn prefix(&self) -> Option<String> {
-        self.shell.prefix()
+        let Ok(root) = &self.layout.work_tree else {
+            return Some(String::new());
+        };
+        let Ok(rel) = self.cwd.strip_prefix(root) else {
+            return Some(String::new());
+        };
+        let mut prefix = String::new();
+        for part in rel.components() {
+            prefix.push_str(&part.as_os_str().to_string_lossy());
+            prefix.push('/');
+        }
+        Some(prefix)
     }
 
     fn empty_tree(&self) -> Result<String, BackendError> {
@@ -252,19 +361,19 @@ impl Backend for Gitoxide {
         let entries = std::fs::read(path)
             .map_err(io_error)
             .and_then(|bytes| config::parse(&bytes));
-        or_git("config --file", entries, || self.shell.config_file(path))
+        self.or_git("config --file", entries, || self.shell.config_file(path))
     }
 
     fn config_blob(&self, revision: &str) -> Result<Option<ConfigList>, BackendError> {
         let entries = config::blob(&self.repo.to_thread_local(), revision);
-        or_git("config --blob", entries, || {
+        self.or_git("config --blob", entries, || {
             self.shell.config_blob(revision)
         })
     }
 
     fn current_branch(&self) -> Result<Option<String>, BackendError> {
         let branch = refs::current_branch(&self.repo.to_thread_local());
-        or_git("symbolic-ref HEAD", branch, || self.shell.current_branch())
+        self.or_git("symbolic-ref HEAD", branch, || self.shell.current_branch())
     }
 
     fn remotes(&self) -> Result<Vec<String>, BackendError> {
@@ -273,84 +382,86 @@ impl Backend for Gitoxide {
 
     fn config_get(&self, scope: &ConfigScope, key: &str) -> Result<Option<String>, BackendError> {
         if *scope != ConfigScope::Local {
-            return self.shell.config_get(scope, key);
+            return self.git("reading one config file")?.config_get(scope, key);
         }
         let value = config::local_value(&self.layout.common_dir, key);
-        or_git("config --local --get", value, || {
+        self.or_git("config --local --get", value, || {
             self.shell.config_get(scope, key)
         })
     }
 
     fn config_set(&self, scope: &ConfigScope, key: &str, value: &str) -> Result<(), BackendError> {
-        self.shell.config_set(scope, key, value)
+        self.git("writing config")?.config_set(scope, key, value)
     }
 
     fn config_unset(&self, scope: &ConfigScope, key: &str) -> Result<(), BackendError> {
-        self.shell.config_unset(scope, key)
+        self.git("writing config")?.config_unset(scope, key)
     }
 
     fn config_matching(&self, pattern: &str) -> Result<Vec<(String, String)>, BackendError> {
-        self.shell.config_matching(pattern)
+        self.git("listing config by pattern")?
+            .config_matching(pattern)
     }
 
     fn resolve(&self, rev: &OsStr) -> Result<Option<String>, BackendError> {
         let id = refs::resolve(&self.repo.to_thread_local(), rev);
-        or_git("rev-parse", id, || self.shell.resolve(rev))
+        self.or_git("rev-parse", id, || self.shell.resolve(rev))
     }
 
     fn ref_name(&self, rev: &str, short: bool) -> Result<Option<String>, BackendError> {
-        self.shell.ref_name(rev, short)
+        self.git("naming refs")?.ref_name(rev, short)
     }
 
     fn full_ref_name(&self, name: &OsStr) -> Result<Vec<u8>, BackendError> {
-        self.shell.full_ref_name(name)
+        self.git("naming refs")?.full_ref_name(name)
     }
 
     fn ref_exists(&self, name: &OsStr) -> Result<bool, BackendError> {
         let exists = refs::exists(&self.repo.to_thread_local(), name);
-        or_git("show-ref", exists, || self.shell.ref_exists(name))
+        self.or_git("show-ref", exists, || self.shell.ref_exists(name))
     }
 
     fn update_ref(&self, name: &OsStr, new: &str, old: &str) -> Result<(), BackendError> {
-        self.shell.update_ref(name, new, old)
+        self.git("updating refs")?.update_ref(name, new, old)
     }
 
     fn refs(&self, prefixes: &[&str]) -> Result<Vec<Ref>, BackendError> {
         let refs = refs::list(&self.repo.to_thread_local(), prefixes);
-        or_git("for-each-ref", refs, || self.shell.refs(prefixes))
+        self.or_git("for-each-ref", refs, || self.shell.refs(prefixes))
     }
 
     fn refs_by_date(&self) -> Result<Vec<(String, String, Option<i64>)>, BackendError> {
-        self.shell.refs_by_date()
+        self.git("listing refs by date")?.refs_by_date()
     }
 
     fn committer_time(&self, rev: &str) -> Result<Option<i64>, BackendError> {
-        self.shell.committer_time(rev)
+        self.git("reading commit dates")?.committer_time(rev)
     }
 
     fn remote_branches_containing(&self, commit: &str) -> Result<Vec<String>, BackendError> {
-        self.shell.remote_branches_containing(commit)
+        self.git("finding the branches that contain a commit")?
+            .remote_branches_containing(commit)
     }
 
     fn worktrees(&self) -> Result<Vec<WorktreeEntry>, BackendError> {
-        self.shell.worktrees()
+        self.git("listing worktrees")?.worktrees()
     }
 
     fn header_reader(&self) -> Result<Box<dyn HeaderReader>, BackendError> {
         let repo = self.repo.to_thread_local();
-        let shell = self.shell.clone();
+        let shell = self.falls_back.then(|| self.shell.clone());
         Ok(Box::new(objects::Headers::new(repo, self.promisor, shell)))
     }
 
     fn object_reader(&self) -> Result<Box<dyn ObjectReader>, BackendError> {
         let repo = self.repo.to_thread_local();
-        let shell = self.shell.clone();
+        let shell = self.falls_back.then(|| self.shell.clone());
         Ok(Box::new(objects::Objects::new(repo, self.promisor, shell)))
     }
 
     fn object_exists(&self, id: &str) -> Result<bool, BackendError> {
         let exists = objects::exists(&self.repo.to_thread_local(), self.promisor, id);
-        or_git("cat-file -e", exists, || self.shell.object_exists(id))
+        self.or_git("cat-file -e", exists, || self.shell.object_exists(id))
     }
 
     fn read_object(
@@ -361,6 +472,7 @@ impl Backend for Gitoxide {
     ) -> Result<(), BackendError> {
         match objects::content(&self.repo.to_thread_local(), kind, id) {
             Ok(data) => Ok(consume(&mut data.as_slice()).map_err(io_error)?),
+            Err(e) if !self.falls_back => Err(e.into()),
             Err(e) => {
                 trace_fallback("cat-file", &e);
                 self.shell.read_object(kind, id, consume)
@@ -369,7 +481,7 @@ impl Backend for Gitoxide {
     }
 
     fn write_object(&self, kind: &str, content: &[u8]) -> Result<String, BackendError> {
-        self.shell.write_object(kind, content)
+        self.git("writing objects")?.write_object(kind, content)
     }
 
     fn uses_sha256(&self) -> Result<bool, BackendError> {
@@ -379,15 +491,17 @@ impl Backend for Gitoxide {
     fn tree_entry(&self, treeish: &OsStr, path: &str) -> Result<Option<TreeEntry>, BackendError> {
         // `git ls-tree` takes the path from the current directory.
         if !self.at_top {
-            return self.shell.tree_entry(treeish, path);
+            return self
+                .git("tree paths outside the root of the working tree")?
+                .tree_entry(treeish, path);
         }
         let entry = objects::tree_entry(&self.repo.to_thread_local(), treeish, path);
-        or_git("ls-tree", entry, || self.shell.tree_entry(treeish, path))
+        self.or_git("ls-tree", entry, || self.shell.tree_entry(treeish, path))
     }
 
     fn tree_blobs(&self, treeish: &str) -> Result<Vec<(String, String, PathBuf)>, BackendError> {
         let blobs = objects::tree_blobs(&self.repo.to_thread_local(), treeish);
-        or_git("ls-tree -r", blobs, || self.shell.tree_blobs(treeish))
+        self.or_git("ls-tree -r", blobs, || self.shell.tree_blobs(treeish))
     }
 
     fn index_entries_with_attr(
@@ -396,7 +510,7 @@ impl Backend for Gitoxide {
         value: &str,
     ) -> Result<Vec<(String, String, PathBuf)>, BackendError> {
         let entries = index::entries_with_attr(&self.repo.to_thread_local(), attr, value);
-        or_git("ls-files --stage", entries, || {
+        self.or_git("ls-files --stage", entries, || {
             self.shell.index_entries_with_attr(attr, value)
         })
     }
@@ -410,33 +524,34 @@ impl Backend for Gitoxide {
     ) -> Result<Vec<DiffEntry>, BackendError> {
         let repo = self.repo.to_thread_local();
         let entries = diff_index::diff_index(repo, treeish, cached, renames, lfs_filter);
-        or_git("diff-index", entries, || {
+        self.or_git("diff-index", entries, || {
             self.shell.diff_index(treeish, cached, renames, lfs_filter)
         })
     }
 
     fn refresh_index(&self, paths: Option<&[PathBuf]>) -> Result<(), BackendError> {
-        self.shell.refresh_index(paths)
+        self.git("refreshing the index")?.refresh_index(paths)
     }
 
     fn ls_files(&self, pathspec: Option<&OsStr>) -> Result<Vec<PathBuf>, BackendError> {
-        self.shell.ls_files(pathspec)
+        self.git("listing the index")?.ls_files(pathspec)
     }
 
     fn ls_files_excluded(&self, pattern: &OsStr) -> Result<Vec<PathBuf>, BackendError> {
-        self.shell.ls_files_excluded(pattern)
+        self.git("listing ignored files in the index")?
+            .ls_files_excluded(pattern)
     }
 
     fn changed_files(&self, from: &str, to: Option<&str>) -> Result<Vec<PathBuf>, BackendError> {
-        self.shell.changed_files(from, to)
+        self.git("listing changed files")?.changed_files(from, to)
     }
 
     fn has_changes(&self, path: &Path) -> Result<bool, BackendError> {
-        self.shell.has_changes(path)
+        self.git("checking a file for changes")?.has_changes(path)
     }
 
     fn has_tracked_changes(&self) -> Result<bool, BackendError> {
-        self.shell.has_tracked_changes()
+        self.git("checking for changes")?.has_tracked_changes()
     }
 
     fn rev_list_objects(
@@ -445,7 +560,8 @@ impl Backend for Gitoxide {
         exclude: &[&str],
         limits: &Limits,
     ) -> Result<Vec<RevListEntry>, BackendError> {
-        self.shell.rev_list_objects(include, exclude, limits)
+        self.git("walking history")?
+            .rev_list_objects(include, exclude, limits)
     }
 
     fn commits(
@@ -453,7 +569,7 @@ impl Backend for Gitoxide {
         include: &[OsString],
         exclude: &[OsString],
     ) -> Result<Vec<String>, BackendError> {
-        self.shell.commits(include, exclude)
+        self.git("walking history")?.commits(include, exclude)
     }
 
     fn changed_paths(
@@ -462,11 +578,12 @@ impl Backend for Gitoxide {
         exclude: &[&str],
         limits: &Limits,
     ) -> Result<Vec<String>, BackendError> {
-        self.shell.changed_paths(include, exclude, limits)
+        self.git("walking history")?
+            .changed_paths(include, exclude, limits)
     }
 
     fn reflog(&self, name: &str) -> Result<Vec<String>, BackendError> {
-        self.shell.reflog(name)
+        self.git("reading reflogs")?.reflog(name)
     }
 
     fn log_pointers(
@@ -476,31 +593,40 @@ impl Backend for Gitoxide {
         first_parent: bool,
         side: DiffSide,
     ) -> Result<LogPointers, BackendError> {
-        self.shell.log_pointers(revs, since, first_parent, side)
+        self.git("walking history")?
+            .log_pointers(revs, since, first_parent, side)
     }
 
     fn git_version(&self) -> Option<String> {
-        self.shell.git_version()
+        self.falls_back.then(|| self.shell.git_version()).flatten()
     }
 
     fn git_dir_at(&self, path: &Path) -> Result<PathBuf, BackendError> {
-        self.shell.git_dir_at(path)
+        self.git("finding another repository")?.git_dir_at(path)
     }
 
     fn system_attributes_var(&self) -> Option<String> {
-        self.shell.system_attributes_var()
+        self.falls_back
+            .then(|| self.shell.system_attributes_var())
+            .flatten()
     }
 
     fn remote_exists(&self, name: &str) -> bool {
-        self.shell.remote_exists(name)
+        if self.falls_back {
+            return self.shell.remote_exists(name);
+        }
+        self.repo
+            .to_thread_local()
+            .find_remote(name)
+            .is_ok_and(|remote| remote.url(gix::remote::Direction::Fetch).is_some())
     }
 
     fn remote_tags(&self, remote: &str) -> Result<String, BackendError> {
-        self.shell.remote_tags(remote)
+        self.git("listing a remote\'s tags")?.remote_tags(remote)
     }
 
     fn fetch(&self, remotes: &[String]) -> Result<(), BackendError> {
-        self.shell.fetch(remotes)
+        self.git("fetching")?.fetch(remotes)
     }
 
     fn clone_repository(
@@ -508,11 +634,12 @@ impl Backend for Gitoxide {
         config: &[&str],
         args: &[String],
     ) -> Result<ExitStatus, BackendError> {
-        self.shell.clone_repository(config, args)
+        self.git("cloning")?.clone_repository(config, args)
     }
 
     fn submodule_foreach(&self, command: &str) -> Result<ExitStatus, BackendError> {
-        self.shell.submodule_foreach(command)
+        self.git("running a command in submodules")?
+            .submodule_foreach(command)
     }
 
     fn fast_export(
@@ -520,27 +647,28 @@ impl Backend for Gitoxide {
         include: &[OsString],
         exclude: &[OsString],
     ) -> Result<(Child, GitCommand), BackendError> {
-        self.shell.fast_export(include, exclude)
+        self.git("exporting history")?.fast_export(include, exclude)
     }
 
     fn fast_import(&self, marks: Option<&Path>) -> Result<(Child, GitCommand), BackendError> {
-        self.shell.fast_import(marks)
+        self.git("importing history")?.fast_import(marks)
     }
 
     fn checkout_head(&self) -> Result<(), BackendError> {
-        self.shell.checkout_head()
+        self.git("checking out")?.checkout_head()
     }
 
     fn add(&self, paths: &[OsString]) -> Result<(), BackendError> {
-        self.shell.add(paths)
+        self.git("staging files")?.add(paths)
     }
 
     fn has_staged_changes(&self, paths: &[OsString]) -> Result<bool, BackendError> {
-        self.shell.has_staged_changes(paths)
+        self.git("checking for staged changes")?
+            .has_staged_changes(paths)
     }
 
     fn commit_only(&self, message: &OsStr, paths: &[OsString]) -> Result<(), BackendError> {
-        self.shell.commit_only(message, paths)
+        self.git("committing")?.commit_only(message, paths)
     }
 }
 
@@ -592,6 +720,72 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn knows_where_the_directory_is_as_git_does() {
+        use crate::tests::commit_helper::{commit_file, init_repo, run};
+        let tmp = init_repo();
+        commit_file(&tmp, "a.txt", b"a");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("sub/dir")).unwrap();
+        run(root, &["worktree", "add", "-q", "wt"]);
+        std::fs::create_dir_all(root.join("wt/sub")).unwrap();
+        let bare = tempfile::tempdir().unwrap();
+        run(bare.path(), &["init", "-q", "--bare"]);
+        for dir in [
+            root.to_path_buf(),
+            root.join("sub"),
+            root.join("sub/dir"),
+            root.join(".git"),
+            root.join(".git/objects"),
+            root.join("wt"),
+            root.join("wt/sub"),
+            bare.path().to_path_buf(),
+        ] {
+            let (gitoxide, _) = Gitoxide::open(&dir).unwrap();
+            let shell = Shell::open(&dir).0;
+            let shown = dir.display();
+            assert_eq!(gitoxide.prefix(), shell.prefix(), "prefix in {shown}");
+            assert_eq!(
+                gitoxide.inside_work_tree(),
+                shell.inside_work_tree(),
+                "inside the working tree in {shown}"
+            );
+            assert_eq!(
+                gitoxide.inside_git_dir(),
+                shell.inside_git_dir(),
+                "inside the Git directory in {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn gitoxide_only_refuses_to_run_git() {
+        use crate::tests::commit_helper::{commit_file, init_repo};
+        let tmp = init_repo();
+        commit_file(&tmp, "a.txt", b"a");
+        let (mut gitoxide, _) = Gitoxide::open(tmp.path()).unwrap();
+        gitoxide.falls_back = false;
+        let refused = |e: BackendError| {
+            matches!(
+                e,
+                BackendError::Gix(GixError::Unsupported {
+                    what: Unsupported::Operation("writing objects"),
+                    ..
+                })
+            )
+        };
+        assert!(refused(gitoxide.write_object("blob", b"x").unwrap_err()));
+        // Where gix fails, its own error, not `git`'s answer.
+        assert!(matches!(
+            gitoxide.resolve(OsStr::new("HEAD@{1}")),
+            Err(BackendError::Gix(_))
+        ));
+        assert_eq!(gitoxide.git_version(), None);
+        assert!(!gitoxide.remote_exists("origin"));
+        // gix still answers what it can.
+        assert!(gitoxide.resolve(OsStr::new("HEAD")).unwrap().is_some());
     }
 
     #[test]

@@ -56,6 +56,7 @@ impl Repo {
             Err(_) => (None, false),
         };
         let config = Config::load_in(&*backend, cwd, work_tree, bare)?;
+        crate::backend::warn_unavailable(&config);
         Ok(Self {
             cwd: cwd.to_path_buf(),
             backend,

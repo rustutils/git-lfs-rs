@@ -10,6 +10,10 @@
 
   The `User-Agent` header of every request, in place of `git-lfs-rs/<version> (<os> <arch>)`. For a server or proxy that only lets some client names through. The environment variable wins. Git's own `http.userAgent` doesn't apply to Git LFS, so each can be set without the other.
 
+- `lfs.gitBackend` / `GIT_LFS_BACKEND`
+
+  How Git LFS reads the repository. `git`, the default, runs `git` for everything. `gitoxide` reads the repository in process with gitoxide, and runs `git` for what gitoxide can't do. `gitoxide-only` never runs `git`, and fails where gitoxide can't do something, which shows where it falls short. Most writes and `git lfs clone` need `git` for now. The environment variable wins. `.lfsconfig` can't set it. An unknown value, or gitoxide in a build without it, prints a warning and uses `git`. `git lfs env` shows the backend when it isn't `git`, and `GIT_TRACE` says why `gitoxide` ran `git` instead.
+
 - `GIT_LFS_SKIP_SMUDGE`
 
   Skip pointer-to-content conversion in `git lfs smudge` and `git lfs filter-process`. Equivalent to running `git lfs install --skip-smudge` (which sets it via `filter.lfs.process`). Any value other than empty / `0` / `false` enables it.

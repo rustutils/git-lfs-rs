@@ -106,6 +106,9 @@ impl<'a> Expected<'a> {
             &["version"],
         ));
         lines.push(run("git", &["version"]));
+        if crate::harness::gitoxide() {
+            lines.push("GitBackend=gitoxide".to_owned());
+        }
         lines.extend(self.endpoints.iter().cloned());
         let path = |p: PathBuf| p.to_string_lossy().into_owned();
         let (work, git, common, storage, media, temp) = match &self.layout {
@@ -731,7 +734,11 @@ fn env_shows_fetch_filters_and_extensions_in_order() {
         repo.git(["config", key, value]).ok();
     }
     let stdout = repo.lfs(["env"]).ok().stdout();
-    let lines: Vec<&str> = stdout.lines().collect();
+    let mut lines: Vec<&str> = stdout.lines().collect();
+    // Ours shows a backend other than Git after the versions.
+    if crate::harness::gitoxide() {
+        assert_eq!(lines.remove(2), "GitBackend=gitoxide", "{stdout}");
+    }
     assert_eq!(lines[2], "", "{stdout}");
     assert!(lines[3..].iter().all(|l| !l.is_empty()), "{stdout}");
 

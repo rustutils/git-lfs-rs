@@ -609,3 +609,162 @@ fn config_lfs_storage() {
         repo.lfs(["fsck"]).ok();
     }
 }
+
+// Not from the shell suite: choosing the Git backend.
+
+/// Run `git lfs env` in `repo` without the backend the tests run with,
+/// so that the config picks it.
+fn env_with_config_backend(repo: &Repo) -> Run {
+    repo.lfs_command()
+        .args(["env"])
+        .env_remove("GIT_LFS_BACKEND")
+        .merged()
+        .run()
+        .ok()
+}
+
+#[test]
+fn the_backend_is_git_by_default() {
+    let t = Test::new();
+    let repo = t.init("backend-default");
+    env_with_config_backend(&repo)
+        .lacks("GitBackend=")
+        .lacks("warning");
+}
+
+#[cfg(feature = "gitoxide")]
+#[test]
+fn lfs_git_backend_picks_the_backend() {
+    let t = Test::new();
+    let repo = t.init("backend-setting");
+    for backend in ["gitoxide", "gitoxide-only"] {
+        repo.git(["config", "lfs.gitBackend", backend]).ok();
+        env_with_config_backend(&repo).has(&format!("GitBackend={backend}\n"));
+    }
+}
+
+#[cfg(feature = "gitoxide")]
+#[test]
+fn git_lfs_backend_wins_over_lfs_git_backend() {
+    let t = Test::new();
+    let repo = t.init("backend-variable");
+    repo.git(["config", "lfs.gitBackend", "gitoxide-only"]).ok();
+    repo.lfs_command()
+        .args(["env"])
+        .env("GIT_LFS_BACKEND", "git")
+        .run()
+        .ok()
+        .lacks("GitBackend=");
+}
+
+/// A repository can't pick the backend for whoever clones it.
+#[test]
+fn lfsconfig_cannot_pick_the_backend() {
+    let t = Test::new();
+    let repo = t.init("backend-lfsconfig");
+    lfsconfig(&repo, "lfs.gitBackend", "gitoxide-only");
+    env_with_config_backend(&repo).lacks("GitBackend=");
+}
+
+#[test]
+fn an_unknown_backend_warns_and_uses_git() {
+    let t = Test::new();
+    let repo = t.init("backend-unknown");
+    repo.git(["config", "lfs.gitBackend", "libgit2"]).ok();
+    let warning = r#"warning: lfs.gitBackend is "libgit2", which isn't git, gitoxide or gitoxide-only. Using git."#;
+    let run = env_with_config_backend(&repo).lacks("GitBackend=");
+    assert_eq!(run.count(warning), 1, "{}", run.stdout());
+}
+
+#[cfg(not(feature = "gitoxide"))]
+#[test]
+fn gitoxide_without_the_feature_warns_and_uses_git() {
+    let t = Test::new();
+    let repo = t.init("backend-not-built");
+    let run = repo
+        .lfs_command()
+        .args(["env"])
+        .env("GIT_LFS_BACKEND", "gitoxide")
+        .merged()
+        .run()
+        .ok()
+        .lacks("GitBackend=");
+    let warning = "warning: GIT_LFS_BACKEND asks for gitoxide, but this Git LFS was built \
+                   without gitoxide. Using git.";
+    assert_eq!(run.count(warning), 1, "{}", run.stdout());
+}
+
+/// gix doesn't read `GIT_OBJECT_DIRECTORY`, so the repository goes to
+/// `git`, and the trace says why.
+#[cfg(feature = "gitoxide")]
+#[test]
+fn the_trace_says_why_gitoxide_falls_back() {
+    let t = Test::new();
+    let repo = t.init("backend-fallback-trace");
+    let objects = repo.path().join(".git/objects");
+    repo.lfs_command()
+        .args(["ls-files"])
+        .env("GIT_LFS_BACKEND", "gitoxide")
+        .env("GIT_OBJECT_DIRECTORY", &objects)
+        .env("GIT_TRACE", "1")
+        .merged()
+        .run()
+        .ok()
+        .has("gitoxide: open: gitoxide doesn't support GIT_OBJECT_DIRECTORY");
+}
+
+/// With `gitoxide-only`, what gix can't do is an error, not a `git` run.
+#[cfg(all(unix, feature = "gitoxide"))]
+#[test]
+fn gitoxide_only_runs_no_git() {
+    let t = Test::new();
+    let repo = t.init("backend-gitoxide-only");
+    repo.git(["config", "lfs.gitBackend", "gitoxide-only"]).ok();
+    repo.lfs_command()
+        .args(["install", "--local"])
+        .env("GIT_LFS_BACKEND", "gitoxide-only")
+        .merged()
+        .run()
+        .fails()
+        .has("gitoxide doesn't support writing config")
+        .has("hint: set lfs.gitBackend to gitoxide to run `git` where gitoxide can't");
+}
+
+/// Without `git`, what's handed to it fails with the command that needs
+/// it.
+#[cfg(all(unix, feature = "gitoxide"))]
+#[test]
+fn without_git_the_error_names_the_command() {
+    let t = Test::new();
+    let repo = t.init("backend-no-git");
+    let empty = t.dir().join("no-git");
+    std::fs::create_dir_all(&empty).unwrap();
+    repo.lfs_command()
+        .args(["clone", "https://example.com/repo.git", "copy"])
+        .env("GIT_LFS_BACKEND", "gitoxide")
+        .env("PATH", &empty)
+        .merged()
+        .run()
+        .fails()
+        .has("clone https://example.com/repo.git copy")
+        .has("hint: Git LFS runs `git`. Check that Git is installed and on your PATH");
+}
+
+/// `gitoxide-only` doesn't ask `git credential`, which would run `git`.
+#[cfg(feature = "gitoxide")]
+#[test]
+fn gitoxide_only_asks_no_git_credential_helper() {
+    let t = Test::new();
+    let repo = t.remote_and_clone("backend-gitoxide-only-credentials");
+    let run = repo
+        .lfs_command()
+        .args(["locks"])
+        .env("GIT_LFS_BACKEND", "gitoxide-only")
+        .env("GIT_TRACE", "1")
+        .merged()
+        .run();
+    // Without git's helper, the test server's credentials aren't found.
+    run.has("gitoxide-only: not asking `git credential`")
+        .lacks("creds: git credential fill")
+        .has("Git credentials for");
+}

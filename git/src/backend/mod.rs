@@ -17,7 +17,7 @@ use std::process::{Child, ExitStatus};
 use std::sync::Arc;
 
 use crate::cat_file::{BlobContent, CatFileHeader};
-use crate::config::{ConfigList, ConfigScope};
+use crate::config::{Config, ConfigList, ConfigScope};
 use crate::diff_index::DiffEntry;
 use crate::object::TreeEntry;
 use crate::refs::{Ref, WorktreeEntry};
@@ -34,17 +34,125 @@ pub(crate) use shell::Shell;
 
 /// The backend for `cwd`, and the layout of the repository there.
 ///
-/// That's [`Shell`], unless `GIT_LFS_BACKEND` is `gitoxide` in a build
-/// with that feature and gix can read the repository.
+/// That's [`Shell`], unless [`GitBackend`] asks for gitoxide in a build
+/// with that feature. Then it's gix, where gix can open the repository.
 pub(crate) fn open(cwd: &Path) -> (Arc<dyn Backend>, Result<Layout, Error>) {
     #[cfg(feature = "gitoxide")]
-    if std::env::var_os("GIT_LFS_BACKEND").is_some_and(|v| v == "gitoxide")
-        && let Some((backend, layout)) = gitoxide::Gitoxide::open(cwd)
-    {
-        return (Arc::new(backend), Ok(layout));
+    if let Some(opened) = gitoxide::open(cwd) {
+        return opened;
     }
     let (shell, layout) = Shell::open(cwd);
     (Arc::new(shell), layout)
+}
+
+/// Which backend answers for a repository.
+///
+/// `GIT_LFS_BACKEND` picks it, or else `lfs.gitBackend` in the Git
+/// config. `.lfsconfig` can't set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum GitBackend {
+    /// Run `git` for everything.
+    #[default]
+    Git,
+    /// Read the repository with gix, and run `git` for what gix can't do.
+    Gitoxide,
+    /// Read the repository with gix, and fail where gix can't.
+    GitoxideOnly,
+}
+
+impl GitBackend {
+    /// The value that names this backend, such as `gitoxide-only`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Git => "git",
+            Self::Gitoxide => "gitoxide",
+            Self::GitoxideOnly => "gitoxide-only",
+        }
+    }
+
+    /// The backend `name` names, in any case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Git, Self::Gitoxide, Self::GitoxideOnly]
+            .into_iter()
+            .find(|backend| name.eq_ignore_ascii_case(backend.name()))
+    }
+
+    /// The backend this process uses for a repository with `config`.
+    ///
+    /// That's the one `GIT_LFS_BACKEND` or `lfs.gitBackend` names, and
+    /// [`Git`](Self::Git) where they name none, or name gitoxide in a
+    /// build without it.
+    pub fn of(config: &Config) -> Self {
+        choose(
+            env_setting().as_deref(),
+            config.get("lfs.gitbackend"),
+            |_| {},
+        )
+    }
+}
+
+/// `GIT_LFS_BACKEND`, if it's set and not empty.
+fn env_setting() -> Option<String> {
+    std::env::var("GIT_LFS_BACKEND")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// Why the backend asked for isn't the one used.
+#[derive(Debug, PartialEq, Eq)]
+enum Unavailable<'a> {
+    /// The value names no backend.
+    Unknown { from: &'static str, value: &'a str },
+    /// The backend isn't in this build.
+    NotBuilt {
+        from: &'static str,
+        backend: GitBackend,
+    },
+}
+
+/// The backend for the variable `env` and the setting `setting`, where
+/// the variable wins. `unavailable` hears why it's [`GitBackend::Git`]
+/// where they ask for another.
+fn choose(
+    env: Option<&str>,
+    setting: Option<&str>,
+    unavailable: impl FnOnce(Unavailable<'_>),
+) -> GitBackend {
+    let (from, value) = match (env, setting) {
+        (Some(value), _) => ("GIT_LFS_BACKEND", value),
+        (None, Some(value)) => ("lfs.gitBackend", value),
+        (None, None) => return GitBackend::Git,
+    };
+    let Some(backend) = GitBackend::from_name(value) else {
+        unavailable(Unavailable::Unknown { from, value });
+        return GitBackend::Git;
+    };
+    if backend != GitBackend::Git && !cfg!(feature = "gitoxide") {
+        unavailable(Unavailable::NotBuilt { from, backend });
+        return GitBackend::Git;
+    }
+    backend
+}
+
+/// Warn, once in this process, if `config` or `GIT_LFS_BACKEND` asks for
+/// a backend that isn't used.
+pub(crate) fn warn_unavailable(config: &Config) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let env = env_setting();
+    choose(env.as_deref(), config.get("lfs.gitbackend"), |why| {
+        WARNED.call_once(|| match why {
+            Unavailable::Unknown { from, value } => log::warn!(
+                "warning: {from} is {value:?}, which isn't git, gitoxide or \
+                 gitoxide-only. Using git."
+            ),
+            Unavailable::NotBuilt { from, backend } => log::warn!(
+                "warning: {from} asks for {}, but this Git LFS was built \
+                 without gitoxide. Using git.",
+                backend.name()
+            ),
+        });
+    });
 }
 
 /// The operations this crate needs from Git, for one directory.
@@ -373,4 +481,52 @@ pub(crate) trait ObjectReader: Send {
     /// `None` if it's missing or isn't that small.
     fn read(&mut self, name: &str, limit: Option<u64>)
     -> Result<Option<BlobContent>, BackendError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chosen(env: Option<&str>, setting: Option<&str>) -> (GitBackend, Option<String>) {
+        let mut why = None;
+        let backend = choose(env, setting, |u| why = Some(format!("{u:?}")));
+        (backend, why)
+    }
+
+    #[test]
+    fn the_variable_wins_over_the_setting() {
+        assert_eq!(chosen(None, None), (GitBackend::Git, None));
+        assert_eq!(chosen(Some("git"), Some("gitoxide")).0, GitBackend::Git);
+        if cfg!(feature = "gitoxide") {
+            assert_eq!(
+                chosen(None, Some("Gitoxide-Only")).0,
+                GitBackend::GitoxideOnly
+            );
+            assert_eq!(
+                chosen(Some("gitoxide"), Some("git")).0,
+                GitBackend::Gitoxide
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_value_is_git() {
+        let (backend, why) = chosen(None, Some("libgit2"));
+        assert_eq!(backend, GitBackend::Git);
+        assert_eq!(
+            why.as_deref(),
+            Some(r#"Unknown { from: "lfs.gitBackend", value: "libgit2" }"#)
+        );
+    }
+
+    #[cfg(not(feature = "gitoxide"))]
+    #[test]
+    fn gitoxide_is_git_without_the_feature() {
+        let (backend, why) = chosen(Some("gitoxide"), None);
+        assert_eq!(backend, GitBackend::Git);
+        assert_eq!(
+            why.as_deref(),
+            Some(r#"NotBuilt { from: "GIT_LFS_BACKEND", backend: Gitoxide }"#)
+        );
+    }
 }

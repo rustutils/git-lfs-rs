@@ -1069,7 +1069,7 @@ fn href_rewrite_enabled(config: &Config) -> bool {
 }
 
 /// Build the credential helper chain: netrc, the in-process cache, askpass,
-/// then `git credential`.
+/// then `git credential`, except with the `gitoxide-only` backend.
 ///
 /// This is upstream's order. netrc is only added if the user's netrc file
 /// exists. It comes before the cache, so its trace line prints on every
@@ -1089,9 +1089,13 @@ pub(crate) fn default_helper_chain(config: &Config, cred_url: &url::Url) -> Arc<
     {
         helpers.push(Box::new(AskpassHelper::new(askpass)));
     }
-    helpers.push(Box::new(
-        GitCredentialHelper::new().with_protect_protocol(protect_protocol),
-    ));
+    if git_lfs_git::GitBackend::of(config) == git_lfs_git::GitBackend::GitoxideOnly {
+        log::trace!("gitoxide-only: not asking `git credential`");
+    } else {
+        helpers.push(Box::new(
+            GitCredentialHelper::new().with_protect_protocol(protect_protocol),
+        ));
+    }
     Arc::new(HelperChain::new(helpers))
 }
 

@@ -8,8 +8,18 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `lfs.gitBackend`, or `GIT_LFS_BACKEND`, picks how Git LFS reads the
+  repository, in a build with the `gitoxide` feature. `git` is the default.
+  `gitoxide` reads the repository in process and runs `git` only for what
+  gitoxide can't do. `gitoxide-only` never runs `git`, not even as a
+  credential helper, and fails instead. An unknown value prints a warning and
+  uses `git`. `git lfs env` shows the backend when it isn't `git`.
+
 ### Fixed
 
+- `git lfs clone` gives the hint to install Git when `git` can't be found.
 - Pushing a branch the remote already has no longer checks locks on files
   changed only on the remote's other branches. Someone else's lock on such a
   file could block the push with `lfs.locksverify` on.

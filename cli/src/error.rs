@@ -92,6 +92,7 @@ fn hint(err: &(dyn Error + 'static)) -> Option<Cow<'static, str>> {
             .or_else(|| of::<git_lfs_git::Error>(e))
             .or_else(|| of::<git_lfs_git::BackendError>(e))
             .or_else(|| of::<git_lfs_git::GixError>(e))
+            .or_else(|| of::<crate::clone::CloneError>(e))
             .or_else(|| of::<git_lfs_git::FileError>(e))
             .or_else(|| of::<git_lfs_creds::HelperError>(e))
             .or_else(|| of::<crate::http_client::ClientError>(e))
@@ -205,14 +206,20 @@ impl Unexpected for git_lfs_git::Error {
 impl Unexpected for git_lfs_git::BackendError {
     fn unexpected(&self) -> bool {
         match self {
-            Self::Git(e) => matches!(
-                e.failure(),
-                git_lfs_git::CommandFailure::Io(_)
-                    | git_lfs_git::CommandFailure::Exited { code: None, .. }
-            ),
+            Self::Git(e) => e.unexpected(),
             Self::Gix(e) => e.unexpected(),
             _ => false,
         }
+    }
+}
+
+impl Unexpected for git_lfs_git::CommandError {
+    fn unexpected(&self) -> bool {
+        matches!(
+            self.failure(),
+            git_lfs_git::CommandFailure::Io(_)
+                | git_lfs_git::CommandFailure::Exited { code: None, .. }
+        )
     }
 }
 
@@ -437,13 +444,29 @@ impl Hint for git_lfs_git::Error {
 impl Hint for git_lfs_git::BackendError {
     fn hint(&self) -> Option<Cow<'static, str>> {
         match self {
-            Self::Git(e) => match e.failure() {
-                git_lfs_git::CommandFailure::Spawn(e) if e.kind() == io::ErrorKind::NotFound => {
-                    Some("Git LFS runs `git`. Check that Git is installed and on your PATH".into())
-                }
-                _ => None,
-            },
+            Self::Git(e) => e.hint(),
             Self::Gix(e) => e.hint(),
+            _ => None,
+        }
+    }
+}
+
+impl Hint for crate::clone::CloneError {
+    fn hint(&self) -> Option<Cow<'static, str>> {
+        match self {
+            Self::Git(e) => e.hint(),
+            Self::File(e) => e.hint(),
+            _ => None,
+        }
+    }
+}
+
+impl Hint for git_lfs_git::CommandError {
+    fn hint(&self) -> Option<Cow<'static, str>> {
+        match self.failure() {
+            git_lfs_git::CommandFailure::Spawn(e) if e.kind() == io::ErrorKind::NotFound => {
+                Some("Git LFS runs `git`. Check that Git is installed and on your PATH".into())
+            }
             _ => None,
         }
     }
@@ -453,7 +476,7 @@ impl Hint for git_lfs_git::GixError {
     fn hint(&self) -> Option<Cow<'static, str>> {
         match self {
             Self::Unsupported { .. } => {
-                Some("unset GIT_LFS_BACKEND to use `git` for this repository".into())
+                Some("set lfs.gitBackend to gitoxide to run `git` where gitoxide can't".into())
             }
             Self::Corrupt { .. } => Some("check the repository with `git fsck`".into()),
             Self::Io { kind, .. } => io_kind_hint(*kind, "read the repository"),
@@ -691,7 +714,7 @@ mod tests {
             report.contains("-> gitoxide doesn't support a sparse index\n"),
             "{report}"
         );
-        assert!(report.contains("\nhint: unset GIT_LFS_BACKEND"), "{report}");
+        assert!(report.contains("\nhint: set lfs.gitBackend"), "{report}");
         assert!(!unexpected(&unsupported));
     }
 

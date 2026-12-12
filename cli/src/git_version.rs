@@ -40,8 +40,12 @@ pub fn parse(output: &str) -> Option<Version> {
 /// Check that the installed Git is at least [`MINIMUM`].
 ///
 /// A version that can't be parsed passes, so an unusual build of Git isn't
-/// refused.
+/// refused. With the `gitoxide-only` backend, which never runs Git, any
+/// passes.
 pub fn require(repo: &git_lfs_git::Repo) -> Result<(), VersionError> {
+    if git_lfs_git::GitBackend::of(repo.config()) == git_lfs_git::GitBackend::GitoxideOnly {
+        return Ok(());
+    }
     let Some(output) = output(repo) else {
         return Err(VersionError::Unknown);
     };
