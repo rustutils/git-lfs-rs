@@ -837,7 +837,7 @@ impl Backend for Shell {
 
     fn reflog(&self, name: &str) -> Result<Vec<String>, BackendError> {
         Ok(
-            run_git(&self.cwd, &["log", "-g", "--format=%h", name, "--"])?
+            run_git(&self.cwd, &["log", "-g", "--format=%H", name, "--"])?
                 .lines()
                 .map(|l| l.trim().to_owned())
                 .filter(|s| !s.is_empty())

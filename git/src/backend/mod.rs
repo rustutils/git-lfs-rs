@@ -377,7 +377,7 @@ pub(crate) trait Backend: fmt::Debug + Send + Sync {
         limits: &Limits,
     ) -> Result<Vec<String>, BackendError>;
 
-    /// The commits in the reflog of `name`, newest first.
+    /// The IDs of the commits in the reflog of `name`, newest first.
     fn reflog(&self, name: &str) -> Result<Vec<String>, BackendError>;
 
     /// The pointers on the `side` of the diffs of the commits `revs`

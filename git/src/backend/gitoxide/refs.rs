@@ -187,6 +187,44 @@ pub(super) fn full_name(repo: &gix::Repository, name: &OsStr) -> Result<Vec<u8>,
     })
 }
 
+/// The commits in the reflog of the ref with the full name `name`,
+/// newest first, as `git log -g --format=%H <name>` lists them. Empty if
+/// it has no reflog.
+///
+/// Unsupported for a ref that doesn't exist, and a reflog with an entry
+/// Git would show otherwise, or refuse: one that deletes the ref, or
+/// points at a missing object or one that isn't a commit.
+pub(super) fn reflog(repo: &gix::Repository, name: &str) -> Result<Vec<String>, GixError> {
+    let Some(reference) = repo
+        .try_find_reference(name)
+        .or_gix()?
+        .filter(|r| name.starts_with("refs/") && r.name().as_bstr() == name)
+    else {
+        // Git says it's a bad revision.
+        return unsupported(Unsupported::Operation("refs that don't exist"));
+    };
+    let mut platform = reference.log_iter();
+    let Some(lines) = platform.rev().map_err(super::io_error)? else {
+        return Ok(Vec::new());
+    };
+    let mut ids = Vec::new();
+    for line in lines {
+        let id = line.or_gix()?.new_oid;
+        let is_commit = !id.is_null()
+            && repo
+                .try_find_header(id)
+                .or_gix()?
+                .is_some_and(|header| header.kind() == gix::object::Kind::Commit);
+        if !is_commit {
+            return unsupported(Unsupported::Operation(
+                "reflogs with entries that aren't commits",
+            ));
+        }
+        ids.push(id.to_hex().to_string());
+    }
+    Ok(ids)
+}
+
 /// Whether the ref with the full name `name` exists.
 pub(super) fn exists(repo: &gix::Repository, name: &OsStr) -> Result<bool, GixError> {
     let Some(name) = name.to_str().filter(|name| name.starts_with("refs/")) else {
@@ -514,6 +552,40 @@ mod tests {
 
         run(dir, &["checkout", "-q", "--detach"]);
         check("detached");
+    }
+
+    #[test]
+    fn reads_reflogs_as_git_does() {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        commit_file(&tmp, "a.txt", b"a");
+        commit_file(&tmp, "a.txt", b"b");
+        run(dir, &["reset", "-q", "--hard", "HEAD~1"]);
+        for content in ["c", "d"] {
+            std::fs::write(dir.join("a.txt"), content).unwrap();
+            run(dir, &["stash", "-q"]);
+        }
+        run(dir, &["update-ref", "refs/heads/nolog", "HEAD"]);
+        std::fs::remove_file(dir.join(".git/logs/refs/heads/nolog")).unwrap();
+
+        let (gitoxide, _) = Gitoxide::open(dir).unwrap();
+        let shell = Shell::open(dir).0;
+        // gix itself, since the backend would hide a failure behind
+        // `git`'s answer.
+        let repo = gitoxide.repo.to_thread_local();
+        for name in ["refs/stash", "refs/heads/main", "refs/heads/nolog"] {
+            assert_eq!(
+                super::reflog(&repo, name).unwrap(),
+                shell.reflog(name).unwrap(),
+                "reflog of {name}"
+            );
+        }
+        assert_eq!(super::reflog(&repo, "refs/stash").unwrap().len(), 2);
+        assert_eq!(super::reflog(&repo, "refs/heads/main").unwrap().len(), 3);
+        assert!(matches!(
+            super::reflog(&repo, "refs/nothing"),
+            Err(crate::GixError::Unsupported { .. })
+        ));
     }
 
     /// Commit at `time`, in seconds since the Unix epoch.

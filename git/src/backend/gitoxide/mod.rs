@@ -597,7 +597,8 @@ impl Backend for Gitoxide {
     }
 
     fn reflog(&self, name: &str) -> Result<Vec<String>, BackendError> {
-        self.git("reading reflogs")?.reflog(name)
+        let ids = refs::reflog(&self.repo.to_thread_local(), name);
+        self.or_git("log -g", ids, || self.shell.reflog(name))
     }
 
     fn log_pointers(
