@@ -256,7 +256,7 @@ fn scan_dir(repo: &Repo) -> &Path {
 }
 
 /// One blob from [`scan_tree_blobs`], whether or not it's a pointer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TreeBlob {
     /// Path of the blob in the tree.
@@ -282,27 +282,8 @@ pub fn scan_tree_blobs(repo: &Repo, reference: &str) -> Result<Vec<TreeBlob>, Er
     scan_tree_blobs_for_ref(repo, reference)
 }
 
+/// Every blob in the tree at `reference`, with its size.
 fn scan_tree_blobs_for_ref(repo: &Repo, reference: &str) -> Result<Vec<TreeBlob>, Error> {
-    let entries = ls_tree_blobs(repo, reference)?;
-    let mut bcheck = CatFileBatchCheck::spawn(repo)?;
-    let mut blobs = Vec::new();
-    for (mode, oid, path) in entries {
-        if let CatFileHeader::Found { kind, size, .. } = bcheck.check(&oid)?
-            && kind == "blob"
-        {
-            blobs.push(TreeBlob {
-                path,
-                blob_oid: oid,
-                size,
-                mode,
-            });
-        }
-    }
-    Ok(blobs)
-}
-
-/// The mode, object ID and path of every blob in the tree at `reference`.
-fn ls_tree_blobs(repo: &Repo, reference: &str) -> Result<Vec<(String, String, PathBuf)>, Error> {
     repo.backend()
         .tree_blobs(reference)
         .map_err(|source| Error::ReadTree {
@@ -339,11 +320,13 @@ fn scan_blobs_in_range(repo: &Repo, range: &str) -> Result<Vec<TreeBlob>, Error>
 /// stored at several paths gets an entry for each, like upstream's
 /// `ScanTree`.
 pub fn scan_tree(repo: &Repo, reference: &str) -> Result<Vec<PointerEntry>, Error> {
-    let candidates = ls_tree_blobs(repo, reference)?
+    // The listing has the sizes, so only the small blobs are read.
+    let candidates = scan_tree_blobs_for_ref(repo, reference)?
         .into_iter()
-        .map(|(_, oid, path)| (oid, Some(path)))
+        .filter(|blob| (blob.size as usize) < MAX_POINTER_SIZE)
+        .map(|blob| (blob.blob_oid, Some(blob.path)))
         .collect();
-    read_pointers(repo, candidates, Sizes::CheckFirst, false, &mut |_| {})
+    read_pointers(repo, candidates, Sizes::ReadAll, false, &mut |_| {})
 }
 
 /// Find the LFS pointers in the index that differ from `reference`.
@@ -589,6 +572,34 @@ mod tests {
         assert_eq!(result[1].path.as_deref(), Some(Path::new("second.bin")));
         // Same OID under both paths.
         assert_eq!(result[0].oid, result[1].oid);
+    }
+
+    #[test]
+    fn scan_tree_blobs_has_sizes_and_skips_a_missing_blob() {
+        let repo = init_repo();
+        commit_file(&repo, "kept.txt", b"kept");
+        commit_file(&repo, "gone.txt", b"gone");
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["rev-parse", "HEAD:gone.txt"])
+            .output()
+            .unwrap();
+        let gone = String::from_utf8(out.stdout).unwrap();
+        let gone = gone.trim();
+        std::fs::remove_file(
+            repo.path()
+                .join(".git/objects")
+                .join(&gone[..2])
+                .join(&gone[2..]),
+        )
+        .unwrap();
+
+        let blobs = scan_tree_blobs(&Repo::open(repo.path()).unwrap(), "HEAD").unwrap();
+        assert_eq!(blobs.len(), 1, "{blobs:?}");
+        assert_eq!(blobs[0].path, Path::new("kept.txt"));
+        assert_eq!(blobs[0].size, 4);
+        assert_eq!(blobs[0].mode, "100644");
     }
 
     #[test]

@@ -431,6 +431,21 @@ pub fn unlock(
             }
         }
     }
+    // Ask Git once whether any of the paths has changes. Usually none
+    // does, and then each needn't be asked about.
+    let locals: Vec<PathBuf> = paths
+        .iter()
+        .filter_map(|raw| match resolve_lock_path_os(repo.cwd(), &root, raw) {
+            Ok((_, local)) => Some(local),
+            Err(_) if opts.force => Some(PathBuf::from(raw)),
+            Err(_) => None,
+        })
+        .collect();
+    let locals: Vec<&Path> = locals.iter().map(PathBuf::as_path).collect();
+    let check_each = !matches!(
+        git_lfs_git::index::any_has_changes(repo, &locals),
+        Ok(false)
+    );
     for raw in paths {
         let (path, local) = match resolve_lock_path_os(repo.cwd(), &root, raw) {
             Ok(p) => p,
@@ -451,7 +466,7 @@ pub fn unlock(
             }
         };
 
-        if has_uncommitted_changes(repo, &local) {
+        if check_each && has_uncommitted_changes(repo, &local) {
             if opts.force {
                 eprintln!("warning: unlocking with uncommitted changes");
             } else {

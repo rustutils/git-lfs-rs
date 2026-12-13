@@ -12,12 +12,11 @@
 //! removed, plus the patterns added so far. As in upstream, early
 //! commits don't get patterns for files that only appear later.
 
-use git_lfs_git::BackendError;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::path::Path;
 
 use git_lfs_git::attr::PathPatterns;
+use git_lfs_git::cat_file::CatFileBatch;
 use git_lfs_pointer::Pointer;
 use git_lfs_store::Store;
 
@@ -123,16 +122,73 @@ pub struct Transform<'a> {
     /// Tags and resets of `refs/tags/`, held back until the end of the
     /// stream by [`Self::write_tags`].
     tags: Vec<Command>,
+    /// The reader of blobs and tags from the repository, started when the
+    /// first is read.
+    objects: Option<CatFileBatch>,
     pub stats: Stats,
 }
 
 impl<'a> Transform<'a> {
-    /// The repository the blobs are read from.
-    fn repo(&self) -> &git_lfs_git::Repo {
-        self.opts
-            .repo
-            .as_ref()
-            .expect("the pipeline sets the repository before blobs are read")
+    /// Read the object `id`, which must be of type `kind`, with `consume`.
+    ///
+    /// One reader serves the whole run, since a history can need
+    /// thousands of objects read again.
+    fn read_object<T>(
+        &mut self,
+        kind: &'static str,
+        id: &str,
+        consume: impl FnOnce(&mut dyn Read) -> T,
+    ) -> io::Result<T> {
+        let objects = match &mut self.objects {
+            Some(objects) => objects,
+            slot => {
+                let repo = self
+                    .opts
+                    .repo
+                    .as_ref()
+                    .expect("the pipeline sets the repository before blobs are read");
+                slot.insert(CatFileBatch::spawn(repo).map_err(TransformError::Read)?)
+            }
+        };
+        let read = objects
+            .read_with(id, |actual, content| {
+                (actual == kind)
+                    .then(|| consume(content))
+                    .ok_or_else(|| actual.to_owned())
+            })
+            .map_err(TransformError::Read)?;
+        let id = id.to_owned();
+        match read {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(actual)) => Err(TransformError::WrongKind { kind, id, actual }.into()),
+            None => Err(TransformError::Missing { kind, id }.into()),
+        }
+    }
+
+    /// The content of blob `id`, into a temporary file if it's large.
+    fn read_blob_data(&mut self, id: &str) -> io::Result<Data> {
+        let tmp_dir = self.store.tmp_dir();
+        self.read_object("blob", id, |mut content| {
+            Data::read_from(&mut content, &tmp_dir)
+        })?
+    }
+
+    /// The content of blob `id`.
+    fn read_blob(&mut self, id: &str) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_object("blob", id, |content| content.read_to_end(&mut out))??;
+        Ok(out)
+    }
+
+    /// The name in the header of the tag object `id`.
+    fn tag_name(&mut self, id: &str) -> io::Result<String> {
+        let mut tag = Vec::new();
+        self.read_object("tag", id, |content| content.read_to_end(&mut tag))??;
+        String::from_utf8_lossy(&tag)
+            .lines()
+            .take_while(|l| !l.is_empty())
+            .find_map(|l| l.strip_prefix("tag ").map(str::to_owned))
+            .ok_or_else(|| TransformError::TagNoName { id: id.to_owned() }.into())
     }
 
     pub fn new(store: &'a Store, opts: Options, mode: Mode) -> Self {
@@ -153,6 +209,7 @@ impl<'a> Transform<'a> {
             attrs_add_initial,
             attrs_remove,
             tags: Vec::new(),
+            objects: None,
             stats: Stats::default(),
         }
     }
@@ -232,20 +289,20 @@ impl<'a> Transform<'a> {
                 _ => None,
             })
             .collect();
-        let mut renames = Vec::new();
+        let mut inner_tags = Vec::new();
         for (i, cmd) in self.tags.iter().enumerate() {
             if let Command::Tag(t) = cmd
                 && let (Some(mark), Some(oid)) = (t.mark, &t.original_oid)
                 && inner.contains(mark.to_string().as_str())
             {
-                let name = tag_name(self.repo(), oid)?;
-                if name != t.name.as_str() {
-                    renames.push((i, name));
-                }
+                inner_tags.push((i, oid.clone()));
             }
         }
-        for (i, name) in renames {
-            if let Command::Tag(t) = &mut self.tags[i] {
+        for (i, oid) in inner_tags {
+            let name = self.tag_name(&oid)?;
+            if let Command::Tag(t) = &mut self.tags[i]
+                && name != t.name.as_str()
+            {
                 t.name = name.into();
             }
         }
@@ -390,12 +447,16 @@ impl<'a> Transform<'a> {
             return Ok(Some(content.clone()));
         }
         let content = match dataref {
-            DataRef::Mark(m) => match (self.blob_buffer.get(m), self.original_ids.get(m)) {
-                (Some(content), _) => content.to_vec()?,
-                (None, Some(id)) => read_blob(self.repo(), id)?,
-                (None, None) => return Ok(None),
-            },
-            DataRef::Sha(id) => read_blob(self.repo(), id)?,
+            DataRef::Mark(m) => {
+                if let Some(content) = self.blob_buffer.get(m) {
+                    content.to_vec()?
+                } else if let Some(id) = self.original_ids.get(m).cloned() {
+                    self.read_blob(&id)?
+                } else {
+                    return Ok(None);
+                }
+            }
+            DataRef::Sha(id) => self.read_blob(id)?,
         };
         self.attrs_contents.insert(key, content.clone());
         Ok(Some(content))
@@ -538,7 +599,7 @@ impl<'a> Transform<'a> {
             None => (DataRef::Mark(m), converted_before),
             Some(id) if converted_before => (DataRef::Sha(id), false),
             Some(id) => {
-                let content = read_blob_data(self.repo(), &id, &self.store.tmp_dir())?;
+                let content = self.read_blob_data(&id)?;
                 // In fixup, the caller has checked the attributes.
                 let transformed = match self.mode {
                     Mode::Fixup => self.import_blob(path, content)?,
@@ -683,57 +744,20 @@ fn is_pointer(content: &Data) -> bool {
         .is_some_and(|bytes| Pointer::parse(bytes).is_ok())
 }
 
-/// The content of blob `id`, into a temporary file in `tmp_dir` if it's
-/// large.
-fn read_blob_data(repo: &git_lfs_git::Repo, id: &str, tmp_dir: &Path) -> io::Result<Data> {
-    let read = |mut out: &mut dyn Read| Data::read_from(&mut out, tmp_dir);
-    git_lfs_git::object::read_with(repo, "blob", id, read).map_err(|source| {
-        TransformError::ReadBlob {
-            id: id.to_owned(),
-            source,
-        }
-    })?
-}
-
-/// Read blob `id` from `repo`.
-fn read_blob(repo: &git_lfs_git::Repo, id: &str) -> io::Result<Vec<u8>> {
-    let failed = |source| TransformError::ReadBlob {
-        id: id.to_owned(),
-        source,
-    };
-    Ok(git_lfs_git::object::read(repo, "blob", id).map_err(failed)?)
-}
-
-/// The name in the header of the tag object `id`.
-fn tag_name(repo: &git_lfs_git::Repo, id: &str) -> io::Result<String> {
-    let failed = |source| TransformError::ReadTag {
-        id: id.to_owned(),
-        source,
-    };
-    let tag = git_lfs_git::object::read(repo, "tag", id).map_err(failed)?;
-    String::from_utf8_lossy(&tag)
-        .lines()
-        .take_while(|l| !l.is_empty())
-        .find_map(|l| l.strip_prefix("tag ").map(str::to_owned))
-        .ok_or_else(|| TransformError::TagNoName { id: id.to_owned() }.into())
-}
-
 /// Why rewriting a blob or tag failed.
 ///
 /// It travels as the [`io::Error`] the transform returns.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TransformError {
-    #[error("can't read blob {id}")]
-    ReadBlob {
+    #[error(transparent)]
+    Read(git_lfs_git::Error),
+    #[error("{kind} {id} is missing")]
+    Missing { kind: &'static str, id: String },
+    #[error("{id} is a {actual}, not a {kind}")]
+    WrongKind {
+        kind: &'static str,
         id: String,
-        #[source]
-        source: BackendError,
-    },
-    #[error("can't read tag {id}")]
-    ReadTag {
-        id: String,
-        #[source]
-        source: BackendError,
+        actual: String,
     },
     #[error("tag {id} has no name")]
     TagNoName { id: String },

@@ -17,6 +17,16 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
   credential helper, and fails instead. An unknown value prints a warning and
   uses `git`. `git lfs env` shows the backend when it isn't `git`.
 
+### Changed
+
+- Fewer `git` processes, in commands that started one per object, path or
+  commit:
+  - `git lfs migrate import` reads blobs again through one `git cat-file`.
+    That happens when a blob is at a converted path and an unconverted one.
+  - `git lfs unlock` checks all its files for changes with one `git status`.
+  - `git lfs migrate info --fixup`, `fetch`, `prune` and `fsck` read the
+    sizes of a tree's blobs as they list the tree.
+
 ### Fixed
 
 - `git lfs clone` gives the hint to install Git when `git` can't be found.

@@ -27,6 +27,7 @@ use crate::object::TreeEntry;
 use crate::refs::{Ref, WorktreeEntry};
 use crate::repo::Layout;
 use crate::rev_list::{Limits, RevListEntry};
+use crate::scanner::TreeBlob;
 use crate::{BackendError, Error, GitBackend, GitCommand, GixError, Unsupported};
 
 /// Git's message where there's no working tree.
@@ -506,8 +507,8 @@ impl Backend for Gitoxide {
         self.or_git("ls-tree", entry, || self.shell.tree_entry(treeish, path))
     }
 
-    fn tree_blobs(&self, treeish: &str) -> Result<Vec<(String, String, PathBuf)>, BackendError> {
-        let blobs = objects::tree_blobs(&self.repo.to_thread_local(), treeish);
+    fn tree_blobs(&self, treeish: &str) -> Result<Vec<TreeBlob>, BackendError> {
+        let blobs = objects::tree_blobs(&self.repo.to_thread_local(), self.promisor, treeish);
         self.or_git("ls-tree -r", blobs, || self.shell.tree_blobs(treeish))
     }
 
@@ -553,8 +554,8 @@ impl Backend for Gitoxide {
         self.git("listing changed files")?.changed_files(from, to)
     }
 
-    fn has_changes(&self, path: &Path) -> Result<bool, BackendError> {
-        self.git("checking a file for changes")?.has_changes(path)
+    fn has_changes(&self, paths: &[&Path]) -> Result<bool, BackendError> {
+        self.git("checking files for changes")?.has_changes(paths)
     }
 
     fn has_tracked_changes(&self) -> Result<bool, BackendError> {

@@ -237,6 +237,32 @@ fn unlock_multiple_files_json() {
         .has(r#"[{"path":"a.dat","unlocked":true},{"path":"b.dat","unlocked":true}]"#);
 }
 
+/// Without changes to any of the files, one `git status` checks them all.
+#[cfg(unix)]
+#[test]
+fn unlock_multiple_files_runs_git_status_once() {
+    use crate::harness::{git_runs, runs_of};
+
+    let t = Test::new();
+    let repo = two_locks_setup(&t, "unlock-multiple-files-status");
+    let log = git_runs(&t, &repo, &["unlock", "a.dat", "b.dat"]);
+    let runs = runs_of(&log, "status");
+    assert_eq!(runs.len(), 1, "{log}");
+}
+
+/// A changed file among several keeps its lock, and the others are
+/// unlocked.
+#[test]
+fn unlock_multiple_files_with_one_changed() {
+    let t = Test::new();
+    let repo = two_locks_setup(&t, "unlock-multiple-files-one-changed");
+    repo.write("b.dat", "changed\n");
+    repo.lfs(["unlock", "--json", "a.dat", "b.dat"])
+        .fails()
+        .has(r#"{"path":"a.dat","unlocked":true}"#)
+        .has(r#"{"path":"b.dat","unlocked":false,"reason":"Cannot unlock file with uncommitted changes"}"#);
+}
+
 #[test]
 fn unlocking_a_file_makes_it_readonly() {
     let t = Test::new();

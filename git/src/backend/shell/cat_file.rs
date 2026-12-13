@@ -10,7 +10,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use crate::backend::{HeaderReader, ObjectReader};
+use crate::backend::{Consume, HeaderReader, ObjectReader};
 use crate::cat_file::{BlobContent, CatFileHeader};
 use crate::child_stderr::Drain;
 use crate::{BackendError, CommandError, CommandFailure, GitCommand};
@@ -54,6 +54,19 @@ impl Batch {
     ) -> Result<BlobContent, CommandError> {
         let mut content = vec![0u8; size as usize];
         self.process.read_exact(&mut content)?;
+        self.read_newline()?;
+        Ok(BlobContent {
+            oid,
+            kind,
+            size,
+            content,
+        })
+    }
+}
+
+impl Batch {
+    /// Read the newline that ends an object.
+    fn read_newline(&mut self) -> Result<(), CommandError> {
         let mut nl = [0u8; 1];
         self.process.read_exact(&mut nl)?;
         if nl[0] != b'\n' {
@@ -62,12 +75,7 @@ impl Batch {
                 nl[0]
             ))));
         }
-        Ok(BlobContent {
-            oid,
-            kind,
-            size,
-            content,
-        })
+        Ok(())
     }
 }
 
@@ -99,6 +107,28 @@ impl ObjectReader for Batch {
                 Ok(Some(self.read_content(oid, kind, size)?))
             }
         }
+    }
+
+    fn read_with(&mut self, name: &str, consume: Consume<'_>) -> Result<bool, BackendError> {
+        let CatFileHeader::Found { kind, size, .. } = self.process.request(name)? else {
+            return Ok(false);
+        };
+        let mut content = self.process.stdout.by_ref().take(size);
+        consume(&kind, &mut content);
+        // Skip what `consume` didn't read.
+        let skipped = std::io::copy(&mut content, &mut std::io::sink());
+        let short = content.limit() != 0;
+        skipped.map_err(|e| self.process.io(e))?;
+        if short {
+            return Err(self
+                .process
+                .error(CommandFailure::UnexpectedOutput(
+                    "output ended inside an object".into(),
+                ))
+                .into());
+        }
+        self.read_newline()?;
+        Ok(true)
     }
 }
 

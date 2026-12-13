@@ -865,3 +865,36 @@ fn migrate_info_fixup_with_gitattributes_removed_later() {
     let run = run_info(&repo, &["--fixup", "--everything"], false).ok();
     assert!(run.stdout().contains("2/2 files"), "{run}");
 }
+
+/// `--fixup` lists each commit's tree with sizes, so it doesn't start a
+/// `git cat-file --batch-check` for every commit.
+#[cfg(unix)]
+#[test]
+fn migrate_info_fixup_checks_no_sizes_per_commit() {
+    use crate::harness::{git_runs, runs_of};
+
+    let t = Test::new();
+    let repo = t.init("repo");
+    for i in 0..3 {
+        repo.write(&format!("{i}.dat"), format!("raw {i}\n"));
+        repo.commit_all(&format!("add {i}.dat"));
+    }
+    // Tracked only now, so the files above aren't pointers.
+    repo.write(
+        ".gitattributes",
+        "*.dat filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    repo.git(["add", ".gitattributes"]).ok();
+    repo.git(["commit", "-m", "track"]).ok();
+
+    let log = git_runs(&t, &repo, &["migrate", "info", "--everything", "--fixup"]);
+
+    let runs = runs_of(&log, "--batch-check");
+    assert!(runs.is_empty(), "{log}");
+    // One listing per commit, which gitoxide does itself.
+    let listings = if crate::harness::gitoxide() { 0 } else { 4 };
+    assert_eq!(runs_of(&log, "--full-tree").len(), listings, "{log}");
+    repo.lfs(["migrate", "info", "--everything", "--fixup"])
+        .ok()
+        .has("*.dat");
+}

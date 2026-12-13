@@ -23,7 +23,7 @@ use crate::object::TreeEntry;
 use crate::refs::{Ref, WorktreeEntry};
 use crate::repo::Layout;
 use crate::rev_list::{Limits, RevListEntry};
-use crate::scanner::PointerEntry;
+use crate::scanner::{PointerEntry, TreeBlob};
 use crate::{BackendError, CommandError, Error, GitCommand};
 
 #[cfg(feature = "gitoxide")]
@@ -296,9 +296,9 @@ pub(crate) trait Backend: fmt::Debug + Send + Sync {
     /// none.
     fn tree_entry(&self, treeish: &OsStr, path: &str) -> Result<Option<TreeEntry>, BackendError>;
 
-    /// Every blob in the tree of `treeish` and the trees under it: its
-    /// mode, such as `100644`, its ID and its path.
-    fn tree_blobs(&self, treeish: &str) -> Result<Vec<(String, String, PathBuf)>, BackendError>;
+    /// Every blob in the tree of `treeish` and the trees under it, with its
+    /// size. A blob that isn't in the repository is left out.
+    fn tree_blobs(&self, treeish: &str) -> Result<Vec<TreeBlob>, BackendError>;
 
     /// The entries of the index whose path has the attribute `attr` set
     /// to `value`: each one's mode, such as `100644`, its ID and its path.
@@ -344,8 +344,9 @@ pub(crate) trait Backend: fmt::Debug + Send + Sync {
     /// all of its files.
     fn changed_files(&self, from: &str, to: Option<&str>) -> Result<Vec<PathBuf>, BackendError>;
 
-    /// Whether `path` has a staged or unstaged change, or is untracked.
-    fn has_changes(&self, path: &Path) -> Result<bool, BackendError>;
+    /// Whether any of `paths` has a staged or unstaged change, or is
+    /// untracked.
+    fn has_changes(&self, paths: &[&Path]) -> Result<bool, BackendError>;
 
     /// Whether any tracked file has a staged or unstaged change.
     fn has_tracked_changes(&self) -> Result<bool, BackendError>;
@@ -481,7 +482,17 @@ pub(crate) trait ObjectReader: Send {
     /// `None` if it's missing or isn't that small.
     fn read(&mut self, name: &str, limit: Option<u64>)
     -> Result<Option<BlobContent>, BackendError>;
+
+    /// Read the object `name` names with `consume`, given its type and its
+    /// content as it's read. Returns whether the object exists.
+    ///
+    /// The content `consume` leaves unread is skipped.
+    fn read_with(&mut self, name: &str, consume: Consume<'_>) -> Result<bool, BackendError>;
 }
+
+/// What [`ObjectReader::read_with`] calls with an object's type and
+/// content.
+pub(crate) type Consume<'a> = &'a mut dyn FnMut(&str, &mut dyn Read);
 
 #[cfg(test)]
 mod tests {

@@ -10,9 +10,10 @@ use gix::bstr::ByteSlice;
 use gix::objs::tree::EntryKind;
 
 use super::{OrGix, trace_fallback, unsupported};
-use crate::backend::{Backend, HeaderReader, ObjectReader, Shell};
+use crate::backend::{Backend, Consume, HeaderReader, ObjectReader, Shell};
 use crate::cat_file::{BlobContent, CatFileHeader};
 use crate::object::TreeEntry;
+use crate::scanner::TreeBlob;
 use crate::{BackendError, GixError, Unsupported};
 
 /// The full ID in `id`, which Git might read otherwise if it isn't one.
@@ -138,6 +139,21 @@ impl Objects {
     }
 }
 
+impl Objects {
+    /// The `git cat-file` reader to fall back to after `e`, or `e` if
+    /// there's none.
+    fn fallback(&mut self, e: GixError) -> Result<&mut Box<dyn ObjectReader>, BackendError> {
+        let Some(shell) = &self.shell else {
+            return Err(e.into());
+        };
+        trace_fallback("cat-file --batch", &e);
+        Ok(match &mut self.fallback {
+            Some(fallback) => fallback,
+            fallback => fallback.insert(shell.object_reader()?),
+        })
+    }
+}
+
 impl ObjectReader for Objects {
     fn read(
         &mut self,
@@ -146,17 +162,19 @@ impl ObjectReader for Objects {
     ) -> Result<Option<BlobContent>, BackendError> {
         match read(&self.repo, self.promisor, name, limit) {
             Ok(content) => Ok(content),
-            Err(e) => {
-                let Some(shell) = &self.shell else {
-                    return Err(e.into());
-                };
-                trace_fallback("cat-file --batch", &e);
-                let fallback = match &mut self.fallback {
-                    Some(fallback) => fallback,
-                    fallback => fallback.insert(shell.object_reader()?),
-                };
-                fallback.read(name, limit)
+            Err(e) => self.fallback(e)?.read(name, limit),
+        }
+    }
+
+    /// gix reads the whole object into memory first.
+    fn read_with(&mut self, name: &str, consume: Consume<'_>) -> Result<bool, BackendError> {
+        match read(&self.repo, self.promisor, name, None) {
+            Ok(Some(object)) => {
+                consume(&object.kind, &mut object.content.as_slice());
+                Ok(true)
             }
+            Ok(None) => Ok(false),
+            Err(e) => self.fallback(e)?.read_with(name, consume),
         }
     }
 }
@@ -238,24 +256,32 @@ pub(super) fn tree_entry(
 /// from the root, in the order `git ls-tree -r` lists them.
 pub(super) fn tree_blobs(
     repo: &gix::Repository,
+    promisor: bool,
     treeish: &str,
-) -> Result<Vec<(String, String, std::path::PathBuf)>, GixError> {
+) -> Result<Vec<TreeBlob>, GixError> {
     let tree = tree(repo, treeish)?;
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().depthfirst(&mut recorder).or_gix()?;
-    Ok(recorder
-        .records
-        .into_iter()
-        .filter(|entry| entry.mode.is_blob_or_symlink())
-        .map(|entry| {
-            let (mode, _) = mode_and_kind(entry.mode.kind());
-            (
-                mode,
-                entry.oid.to_hex().to_string(),
-                crate::path_from_bytes(entry.filepath.as_bytes()),
-            )
-        })
-        .collect())
+    let mut blobs = Vec::new();
+    for entry in recorder.records {
+        if !entry.mode.is_blob_or_symlink() {
+            continue;
+        }
+        let Some(header) = repo.try_find_header(entry.oid).or_gix()? else {
+            if promisor {
+                return unsupported(Unsupported::PartialClone);
+            }
+            continue;
+        };
+        let (mode, _) = mode_and_kind(entry.mode.kind());
+        blobs.push(TreeBlob {
+            path: crate::path_from_bytes(entry.filepath.as_bytes()),
+            blob_oid: entry.oid.to_hex().to_string(),
+            size: header.size(),
+            mode,
+        });
+    }
+    Ok(blobs)
 }
 
 #[cfg(test)]

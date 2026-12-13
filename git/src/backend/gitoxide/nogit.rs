@@ -19,6 +19,7 @@ use crate::object::TreeEntry;
 use crate::refs::{Ref, WorktreeEntry};
 use crate::repo::Layout;
 use crate::rev_list::{Limits, RevListEntry};
+use crate::scanner::TreeBlob;
 use crate::{BackendError, Error, GitCommand, GixError, Unsupported};
 
 /// Refuses everything but the config outside the repository.
@@ -224,7 +225,7 @@ impl Backend for NoGit {
         Err(unsupported())
     }
 
-    fn tree_blobs(&self, _treeish: &str) -> Result<Vec<(String, String, PathBuf)>, BackendError> {
+    fn tree_blobs(&self, _treeish: &str) -> Result<Vec<TreeBlob>, BackendError> {
         Err(unsupported())
     }
 
@@ -262,7 +263,7 @@ impl Backend for NoGit {
         Err(unsupported())
     }
 
-    fn has_changes(&self, _path: &Path) -> Result<bool, BackendError> {
+    fn has_changes(&self, _paths: &[&Path]) -> Result<bool, BackendError> {
         Err(unsupported())
     }
 

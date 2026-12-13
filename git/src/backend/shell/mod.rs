@@ -14,6 +14,7 @@ use crate::object::TreeEntry;
 use crate::refs::{Ref, WorktreeEntry};
 use crate::repo::Layout;
 use crate::rev_list::{Limits, RevListEntry};
+use crate::scanner::TreeBlob;
 use crate::{BackendError, CommandError, Error, GitCommand};
 
 mod cat_file;
@@ -516,20 +517,20 @@ impl Backend for Shell {
         }))
     }
 
-    fn tree_blobs(&self, treeish: &str) -> Result<Vec<(String, String, PathBuf)>, BackendError> {
+    fn tree_blobs(&self, treeish: &str) -> Result<Vec<TreeBlob>, BackendError> {
         let mut command = self.git();
-        command.args(["ls-tree", "--full-tree", "-r", "-z", treeish]);
+        command.args(["ls-tree", "--full-tree", "-r", "-l", "-z", treeish]);
         let out = checked_output(&mut command)?;
         let mut blobs = Vec::new();
         for record in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-            // `<mode> SP <type> SP <oid>\t<path>`, and the path needn't be
-            // UTF-8.
+            // `<mode> SP <type> SP <oid> SP <size>\t<path>`, with the size
+            // padded, and the path needn't be UTF-8.
             let fields = record.iter().position(|b| *b == b'\t').and_then(|tab| {
                 let mut header = std::str::from_utf8(&record[..tab]).ok()?.split_whitespace();
                 let (mode, kind, oid) = (header.next()?, header.next()?, header.next()?);
-                Some((mode, kind, oid, &record[tab + 1..]))
+                Some((mode, kind, oid, header.next()?, &record[tab + 1..]))
             });
-            let Some((mode, kind, oid, path)) = fields else {
+            let Some((mode, kind, oid, size, path)) = fields else {
                 let record = String::from_utf8_lossy(record);
                 return Err(CommandError::unexpected(
                     &command,
@@ -537,12 +538,16 @@ impl Backend for Shell {
                 )
                 .into());
             };
-            if kind == "blob" {
-                blobs.push((
-                    mode.to_owned(),
-                    oid.to_owned(),
-                    crate::path_from_bytes(path),
-                ));
+            // The size of a blob that's missing is `BAD`.
+            if kind == "blob"
+                && let Ok(size) = size.parse()
+            {
+                blobs.push(TreeBlob {
+                    path: crate::path_from_bytes(path),
+                    blob_oid: oid.to_owned(),
+                    size,
+                    mode: mode.to_owned(),
+                });
             }
         }
         Ok(blobs)
@@ -690,11 +695,30 @@ impl Backend for Shell {
         Ok(split_paths(&out.stdout))
     }
 
-    fn has_changes(&self, path: &Path) -> Result<bool, BackendError> {
-        let mut command = self.git_at_top();
-        command.args(["status", "--porcelain", "--"]).arg(path);
-        let out = checked_output(&mut command)?;
-        Ok(!out.stdout.is_empty())
+    fn has_changes(&self, paths: &[&Path]) -> Result<bool, BackendError> {
+        // Few enough paths per run to stay under Windows' limit of 32767
+        // characters for a command line.
+        const CHUNK_BYTES: usize = 16 * 1024;
+        let mut rest = paths;
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let n = rest
+                .iter()
+                .take_while(|path| {
+                    bytes += path.as_os_str().len() + 1;
+                    bytes <= CHUNK_BYTES
+                })
+                .count()
+                .max(1);
+            let (chunk, after) = rest.split_at(n);
+            let mut command = self.git_at_top();
+            command.args(["status", "--porcelain", "--"]).args(chunk);
+            if !checked_output(&mut command)?.stdout.is_empty() {
+                return Ok(true);
+            }
+            rest = after;
+        }
+        Ok(false)
     }
 
     fn has_tracked_changes(&self) -> Result<bool, BackendError> {

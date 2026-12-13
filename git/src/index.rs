@@ -72,7 +72,18 @@ pub fn changed_files(
 ///
 /// False if Git fails.
 pub fn has_changes(repo: &Repo, path: &Path) -> bool {
-    repo.backend().has_changes(path).unwrap_or(false)
+    repo.backend().has_changes(&[path]).unwrap_or(false)
+}
+
+/// Whether [`has_changes`] is true for any of `paths`, asking Git once for
+/// all of them rather than once each.
+///
+/// An empty list has none.
+pub fn any_has_changes(repo: &Repo, paths: &[&Path]) -> Result<bool, BackendError> {
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    repo.backend().has_changes(paths)
 }
 
 /// Whether any tracked file has a staged or unstaged change. Untracked
@@ -88,4 +99,30 @@ pub fn has_tracked_changes(repo: &Repo) -> Result<bool, BackendError> {
 /// A path that is still modified isn't an error.
 pub fn refresh(repo: &Repo, paths: &[PathBuf]) -> Result<(), BackendError> {
     repo.backend().refresh_index(Some(paths))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::commit_helper::*;
+
+    /// Thousands of paths take more than one `git status`, and a change in
+    /// the last one is still found.
+    #[test]
+    fn any_has_changes_reads_every_chunk() {
+        let dir = init_repo();
+        commit_file(&dir, "a.txt", b"a");
+        let repo = Repo::open(dir.path()).unwrap();
+        let names: Vec<PathBuf> = (0..3000)
+            .map(|i| PathBuf::from(format!("missing-{i:04}.txt")))
+            .chain([PathBuf::from("a.txt")])
+            .collect();
+        let paths: Vec<&Path> = names.iter().map(PathBuf::as_path).collect();
+
+        assert!(!any_has_changes(&repo, &paths).unwrap());
+        std::fs::write(dir.path().join("a.txt"), b"changed").unwrap();
+        assert!(any_has_changes(&repo, &paths).unwrap());
+        assert!(!any_has_changes(&repo, &paths[..3000]).unwrap());
+        assert!(!any_has_changes(&repo, &[]).unwrap());
+    }
 }

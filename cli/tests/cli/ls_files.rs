@@ -776,7 +776,7 @@ fn ls_files_unknown_ref_says_what_failed() {
     let lines: Vec<&str> = stderr.lines().collect();
     assert_eq!(lines[0], r#"can't read the tree of "nope""#, "{run}");
     assert_eq!(
-        lines[1], "  -> running git ls-tree --full-tree -r -z nope",
+        lines[1], "  -> running git ls-tree --full-tree -r -l -z nope",
         "{run}"
     );
     assert!(

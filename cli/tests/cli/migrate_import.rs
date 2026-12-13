@@ -1336,6 +1336,36 @@ fn migrate_import_the_same_blob_at_an_included_and_an_excluded_path() {
     assert_eq!(repo.blob("main", "a.txt").as_deref(), Some("same\n"));
 }
 
+/// A blob read again for an included path, in each of several commits,
+/// is read through one `git cat-file`, not one per commit.
+#[cfg(unix)]
+#[test]
+fn migrate_import_reads_blobs_again_through_one_git() {
+    use crate::harness::{git_runs, runs_of};
+
+    let t = Test::new();
+    let repo = t.init("repo");
+    for i in 0..3 {
+        let content = format!("version {i}\n");
+        // `a.md` comes first in the tree, so the blob is written out as it
+        // is, then read again to convert it for `a.txt`.
+        repo.write("a.md", &content);
+        repo.write("a.txt", &content);
+        repo.commit_all(&format!("commit {i}"));
+    }
+
+    let log = git_runs(&t, &repo, &["migrate", "import", "--include=*.txt"]);
+
+    let runs = runs_of(&log, "cat-file");
+    assert!(runs.len() <= 1, "git cat-file ran more than once:\n{log}");
+    for i in 0..3 {
+        let rev = format!("main~{}", 2 - i);
+        let content = format!("version {i}\n");
+        repo.assert_pointer(&rev, "a.txt", &oid(&content), content.len());
+        assert_eq!(repo.blob(&rev, "a.md"), Some(content), "{rev}");
+    }
+}
+
 /// In a bare repository, what a remote-tracking ref has is rewritten too.
 #[test]
 fn migrate_import_in_a_bare_repository() {

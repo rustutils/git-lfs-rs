@@ -5,6 +5,8 @@
 //! across lookups, such as one `git cat-file` process, since starting
 //! one per object would dominate the cost of scanning thousands of them.
 
+use std::io::Read;
+
 use crate::backend::{HeaderReader, ObjectReader};
 use crate::{Error, Repo};
 
@@ -97,6 +99,33 @@ impl CatFileBatch {
         self.read_with_limit(oid, None)
     }
 
+    /// Read the object named `oid` with `consume`, given its type, such
+    /// as `blob`, and its content as it's read. `None` if it's missing.
+    ///
+    /// Unlike [`CatFileBatch::read`], this doesn't hold the content in
+    /// memory with the `git` backend. The content `consume` leaves unread
+    /// is skipped.
+    pub fn read_with<T>(
+        &mut self,
+        oid: &str,
+        consume: impl FnOnce(&str, &mut dyn Read) -> T,
+    ) -> Result<Option<T>, Error> {
+        let mut consume = Some(consume);
+        let mut value = None;
+        let found = self
+            .reader
+            .read_with(oid, &mut |kind, content| {
+                if let Some(consume) = consume.take() {
+                    value = Some(consume(kind, content));
+                }
+            })
+            .map_err(|source| Error::ReadObject {
+                name: oid.to_owned(),
+                source,
+            })?;
+        Ok(found.then(|| value.expect("the reader calls consume for an object it found")))
+    }
+
     fn read_with_limit(
         &mut self,
         oid: &str,
@@ -130,6 +159,37 @@ mod tests {
         assert_eq!(small.content, b"small");
         let big = batch.read("HEAD:big.txt").unwrap().unwrap();
         assert_eq!(big.size, 5000);
+    }
+
+    #[test]
+    fn read_with_streams_and_stays_in_step() {
+        let repo = init_repo();
+        commit_file(&repo, "big.txt", &[b'x'; 5000]);
+        commit_file(&repo, "small.txt", b"small");
+        let mut batch = CatFileBatch::spawn(&Repo::open(repo.path()).unwrap()).unwrap();
+
+        // Reading only part of an object skips the rest.
+        let start = batch
+            .read_with("HEAD:big.txt", |kind, content| {
+                let mut start = [0u8; 10];
+                content.read_exact(&mut start).unwrap();
+                (kind.to_owned(), start)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(start, ("blob".to_owned(), [b'x'; 10]));
+        let small = batch
+            .read_with("HEAD:small.txt", |_, content| {
+                let mut out = Vec::new();
+                content.read_to_end(&mut out).unwrap();
+                out
+            })
+            .unwrap();
+        assert_eq!(small.as_deref(), Some(&b"small"[..]));
+        let missing = "0000000000000000000000000000000000000001";
+        assert!(batch.read_with(missing, |_, _| ()).unwrap().is_none());
+        let commit = batch.read_with("HEAD", |kind, _| kind.to_owned()).unwrap();
+        assert_eq!(commit.as_deref(), Some("commit"));
     }
 
     #[test]
