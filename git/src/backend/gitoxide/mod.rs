@@ -453,8 +453,10 @@ impl Backend for Gitoxide {
     }
 
     fn remote_branches_containing(&self, commit: &str) -> Result<Vec<String>, BackendError> {
-        self.git("finding the branches that contain a commit")?
-            .remote_branches_containing(commit)
+        let branches = refs::remote_branches_containing(&self.repo.to_thread_local(), commit);
+        self.or_git("branch -r --contains", branches, || {
+            self.shell.remote_branches_containing(commit)
+        })
     }
 
     fn worktrees(&self) -> Result<Vec<WorktreeEntry>, BackendError> {
@@ -589,7 +591,8 @@ impl Backend for Gitoxide {
         include: &[OsString],
         exclude: &[OsString],
     ) -> Result<Vec<String>, BackendError> {
-        self.git("walking history")?.commits(include, exclude)
+        let commits = rev_list::commits(&self.repo.to_thread_local(), include, exclude);
+        self.or_git("rev-list", commits, || self.shell.commits(include, exclude))
     }
 
     fn changed_paths(
@@ -598,8 +601,11 @@ impl Backend for Gitoxide {
         exclude: &[&str],
         limits: &Limits,
     ) -> Result<Vec<String>, BackendError> {
-        self.git("walking history")?
-            .changed_paths(include, exclude, limits)
+        let repo = self.repo.to_thread_local();
+        let paths = rev_list::changed_paths(&repo, include, exclude, limits);
+        self.or_git("log --name-only", paths, || {
+            self.shell.changed_paths(include, exclude, limits)
+        })
     }
 
     fn reflog(&self, name: &str) -> Result<Vec<String>, BackendError> {

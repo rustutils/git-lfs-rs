@@ -11,7 +11,8 @@
 //! this. An excluded commit's objects are left out only where it's the
 //! parent of a listed one.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ffi::OsString;
 
 use gix::ObjectId;
 use gix::bstr::{BString, ByteSlice};
@@ -62,6 +63,120 @@ pub(super) fn objects(
     limits: &Limits,
 ) -> Result<Vec<RevListEntry>, GixError> {
     trace(limits);
+    let tips = tips(repo, include, exclude, limits, true)?;
+    let mut walk = Walk::new(repo);
+    let commits = walk.list_commits(&tips, limits.no_walk, true)?;
+    walk.list_objects(commits)?;
+    Ok(walk.out)
+}
+
+/// The commits that `include` reaches and `exclude` doesn't, newest
+/// first, as `git rev-list <include> ^<exclude>` lists them.
+///
+/// Unsupported as for [`objects`], and for revisions that aren't UTF-8.
+pub(super) fn commits(
+    repo: &gix::Repository,
+    include: &[OsString],
+    exclude: &[OsString],
+) -> Result<Vec<String>, GixError> {
+    fn utf8(revs: &[OsString]) -> Option<Vec<&str>> {
+        revs.iter().map(|r| r.to_str()).collect()
+    }
+    let (Some(include), Some(exclude)) = (utf8(include), utf8(exclude)) else {
+        return unsupported(Unsupported::Operation("revisions that aren't UTF-8"));
+    };
+    let tips = tips(repo, &include, &exclude, &Limits::default(), true)?;
+    let mut walk = Walk::new(repo);
+    let commits = walk.list_commits(&tips, false, false)?;
+    Ok(commits.iter().map(|id| id.to_hex().to_string()).collect())
+}
+
+/// Every path changed by a commit that `include` reaches and `exclude`
+/// doesn't, within `limits`, sorted and each once, as `git log
+/// --name-only <include> ^<exclude> <limits>` lists them.
+///
+/// A merge changes nothing, since `git log` shows no diff for one, and a
+/// renamed file is only at its new path. Unsupported as for [`objects`],
+/// and with config that changes what `git log` lists: copies in
+/// `diff.renames`, `diff.relative` and `diff.ignoreSubmodules`.
+pub(super) fn changed_paths(
+    repo: &gix::Repository,
+    include: &[&str],
+    exclude: &[&str],
+    limits: &Limits,
+) -> Result<Vec<String>, GixError> {
+    let config = repo.config_snapshot();
+    let renames = match config.string("diff.renames") {
+        None => true,
+        Some(value)
+            if [&b"copy"[..], b"copies"].contains(&value.to_ascii_lowercase().as_slice()) =>
+        {
+            return unsupported(Unsupported::Config);
+        }
+        Some(_) => match config.boolean("diff.renames") {
+            Some(renames) => renames,
+            None => return unsupported(Unsupported::Config),
+        },
+    };
+    if config.boolean("diff.relative") == Some(true)
+        || config.string("diff.ignoreSubmodules").is_some()
+    {
+        return unsupported(Unsupported::Config);
+    }
+    let show_root = config.boolean("log.showRoot").unwrap_or(true);
+    let rewrites = renames.then(|| gix::diff::Rewrites {
+        copies: None,
+        percentage: Some(0.5),
+        limit: super::diff_index::rename_limit(repo),
+        // Git pairs empty files too.
+        track_empty: true,
+    });
+    let mut options = gix::diff::Options::default();
+    options.track_path().track_rewrites(rewrites);
+
+    // In Git's order: the revisions, then the options.
+    let tips = tips(repo, include, exclude, limits, false)?;
+    let mut walk = Walk::new(repo);
+    let mut paths = BTreeSet::new();
+    for id in walk.list_commits(&tips, limits.no_walk, false)? {
+        let commit = &walk.commits[&id];
+        let new = commit.tree;
+        let old = match commit.parents.as_slice() {
+            [] if show_root => repo.empty_tree().id,
+            [parent] => {
+                let parent = *parent;
+                walk.parse(parent)?.tree
+            }
+            _ => continue,
+        };
+        let old = repo.find_tree(old).or_gix()?;
+        let new = repo.find_tree(new).or_gix()?;
+        for change in repo.diff_tree_to_tree(&old, &new, options).or_gix()? {
+            if change.entry_mode().is_tree() {
+                continue;
+            }
+            // As the git backend reads `git log`.
+            let path = String::from_utf8_lossy(change.location()).trim().to_owned();
+            if !path.is_empty() {
+                paths.insert(path);
+            }
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// What to start from and exclude, from `include`, then `exclude` after
+/// a `^`, and `limits`, which Git reads first with `limits_first`.
+///
+/// Unsupported where the walk would differ from Git's, as [`objects`]
+/// says.
+fn tips(
+    repo: &gix::Repository,
+    include: &[&str],
+    exclude: &[&str],
+    limits: &Limits,
+    limits_first: bool,
+) -> Result<Vec<Tip>, GixError> {
     if repo.is_shallow().or_gix()? {
         return unsupported(Unsupported::Operation("shallow clones"));
     }
@@ -71,9 +186,44 @@ pub(super) fn objects(
     {
         return unsupported(Unsupported::Operation("grafts and replaced objects"));
     }
-
-    // In Git's order: the options first, then each line of input.
     let mut tips = Vec::new();
+    if limits_first {
+        limit_tips(repo, limits, &mut tips)?;
+    }
+    for rev in include {
+        match rev.split_once("..") {
+            Some((from, to)) => {
+                if to.starts_with('.') {
+                    return unsupported(Unsupported::Operation("symmetric ranges"));
+                }
+                let side = |rev: &str| if rev.is_empty() { "HEAD" } else { rev }.to_owned();
+                tips.push(tip(repo, &side(from), true)?);
+                tips.push(tip(repo, &side(to), false)?);
+            }
+            None => match rev.strip_prefix('^') {
+                Some(rev) => tips.push(tip(repo, rev, true)?),
+                None => tips.push(tip(repo, rev, false)?),
+            },
+        }
+    }
+    for rev in exclude {
+        tips.push(tip(repo, rev, true)?);
+    }
+    if !limits_first {
+        limit_tips(repo, limits, &mut tips)?;
+    }
+    if limits.no_walk && tips.iter().any(|t| t.exclude) {
+        return unsupported(Unsupported::Operation("--no-walk with excludes"));
+    }
+    Ok(tips)
+}
+
+/// The refs `limits` starts from or excludes, added to `tips`.
+fn limit_tips(
+    repo: &gix::Repository,
+    limits: &Limits,
+    tips: &mut Vec<Tip>,
+) -> Result<(), GixError> {
     if limits.all {
         if !repo.worktrees().or_gix()?.is_empty() {
             return unsupported(Unsupported::Operation("--all with linked worktrees"));
@@ -103,38 +253,7 @@ pub(super) fn objects(
             });
         }
     }
-    for rev in include {
-        match rev.split_once("..") {
-            Some((from, to)) => {
-                if to.starts_with('.') {
-                    return unsupported(Unsupported::Operation("symmetric ranges"));
-                }
-                let side = |rev: &str| if rev.is_empty() { "HEAD" } else { rev }.to_owned();
-                tips.push(tip(repo, &side(from), true)?);
-                tips.push(tip(repo, &side(to), false)?);
-            }
-            None => match rev.strip_prefix('^') {
-                Some(rev) => tips.push(tip(repo, rev, true)?),
-                None => tips.push(tip(repo, rev, false)?),
-            },
-        }
-    }
-    for rev in exclude {
-        tips.push(tip(repo, rev, true)?);
-    }
-    if limits.no_walk && tips.iter().any(|t| t.exclude) {
-        return unsupported(Unsupported::Operation("--no-walk with excludes"));
-    }
-
-    let mut walk = Walk {
-        repo,
-        flags: HashMap::new(),
-        commits: HashMap::new(),
-        pending: Vec::new(),
-        out: Vec::new(),
-    };
-    walk.run(&tips, limits.no_walk)?;
-    Ok(walk.out)
+    Ok(())
 }
 
 /// Trace the walk as the `git rev-list` it stands in for, so that
@@ -182,7 +301,17 @@ struct Walk<'r> {
     out: Vec<RevListEntry>,
 }
 
-impl Walk<'_> {
+impl<'r> Walk<'r> {
+    fn new(repo: &'r gix::Repository) -> Self {
+        Walk {
+            repo,
+            flags: HashMap::new(),
+            commits: HashMap::new(),
+            pending: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
     fn has(&self, id: ObjectId, flag: u8) -> bool {
         self.flags.get(&id).is_some_and(|f| f & flag != 0)
     }
@@ -372,7 +501,15 @@ impl Walk<'_> {
         Ok(())
     }
 
-    fn run(&mut self, tips: &[Tip], no_walk: bool) -> Result<(), GixError> {
+    /// The commits to list, in Git's order. With `edges`, the objects in
+    /// the trees of excluded parents are excluded too, as Git does where
+    /// it lists objects.
+    fn list_commits(
+        &mut self,
+        tips: &[Tip],
+        no_walk: bool,
+        edges: bool,
+    ) -> Result<Vec<ObjectId>, GixError> {
         // Git flags each object as it reads the arguments, before it
         // handles any of them.
         for tip in tips {
@@ -427,7 +564,7 @@ impl Walk<'_> {
             let found = self.limit_list(list)?;
             // Git's `mark_edges_uninteresting`: the trees of excluded
             // parents.
-            for &commit in &found {
+            for &commit in found.iter().filter(|_| edges) {
                 if self.has(commit, UNINTERESTING) {
                     let tree = self.commits[&commit].tree;
                     self.mark_tree_uninteresting(tree)?;
@@ -448,11 +585,15 @@ impl Walk<'_> {
             }
         }
 
-        for commit in listed {
-            // Excluded since it was found.
-            if self.has(commit, UNINTERESTING) {
-                continue;
-            }
+        // Less those excluded since they were found.
+        listed.retain(|commit| !self.has(*commit, UNINTERESTING));
+        Ok(listed)
+    }
+
+    /// List `commits`, then the tags given and what's in the commits'
+    /// trees.
+    fn list_objects(&mut self, commits: Vec<ObjectId>) -> Result<(), GixError> {
+        for commit in commits {
             let tree = self.commits[&commit].tree;
             self.pending.push((tree, BString::default()));
             self.show(commit, None);
@@ -474,6 +615,7 @@ impl Walk<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fmt::Write as _;
     use std::io::Write as _;
     use std::path::Path;
@@ -507,8 +649,31 @@ mod tests {
     /// at several paths, deletions, a submodule, annotated tags and a tag
     /// of a tag, branches and remote-tracking branches.
     fn random_history(dir: &Path, rng: &mut Rng, count: usize) -> (Vec<String>, Vec<String>) {
-        let paths = ["a", "d/b", "d/e/c", "f", "g/h", "g/i/j"];
-        let contents = ["1", "2", "3", "4"];
+        // The files of each commit, by mark, to rename and copy from.
+        let mut trees: Vec<BTreeSet<String>> = Vec::new();
+        // A file replaces a directory of the same name, and the other way
+        // around.
+        fn remove(tree: &mut BTreeSet<String>, path: &str) {
+            tree.retain(|p| p != path && !p.starts_with(&format!("{path}/")));
+        }
+        fn add(tree: &mut BTreeSet<String>, path: &str) {
+            remove(tree, path);
+            tree.retain(|p| !path.starts_with(&format!("{p}/")));
+            tree.insert(path.to_owned());
+        }
+        let paths = ["a", "d/b", "d/e/c", "f", "g/h", "g/i/j", "g"];
+        // Short and empty content, and longer content that differs in
+        // a line, which Git finds renames of by how similar it is.
+        let long: String = (0..12).map(|n| format!("line {n}\n")).collect();
+        let contents = [
+            String::new(),
+            "1".to_owned(),
+            "2".to_owned(),
+            long.clone(),
+            long.replace("line 3", "changed"),
+            long.replace("line 3", "changed").replace("line 9", "other"),
+            (0..12).map(|n| format!("else {n}\n")).collect(),
+        ];
         let mut stream = String::new();
         let mut date = 1_600_000_000;
         for i in 1..=count {
@@ -522,10 +687,12 @@ mod tests {
             writeln!(stream, "mark :{i}").unwrap();
             writeln!(stream, "committer A <a@example.com> {date} +0000").unwrap();
             writeln!(stream, "data 2\nc\n").unwrap();
+            let mut parent = None;
             if i > 1 {
                 // Mostly recent parents, so the history is long and thin.
                 let first = i - 1 - rng.below((i - 1).min(4));
                 writeln!(stream, "from :{first}").unwrap();
+                parent = Some(first);
                 if i > 2 && rng.chance(20) {
                     let other = 1 + rng.below(i - 1);
                     if other != first {
@@ -533,19 +700,46 @@ mod tests {
                     }
                 }
             }
-            for _ in 0..1 + rng.below(2) {
+            // The files the commit starts from, as fast-import takes them
+            // from the first parent.
+            let mut tree = parent.map(|p| trees[p - 1].clone()).unwrap_or_default();
+            for _ in 0..1 + rng.below(3) {
                 let path = paths[rng.below(paths.len())];
-                if rng.chance(15) {
-                    writeln!(stream, "D {path}").unwrap();
-                } else {
-                    let content = contents[rng.below(contents.len())];
-                    writeln!(stream, "M 100644 inline {path}\ndata 1\n{content}").unwrap();
+                let existing: Vec<&String> = tree.iter().collect();
+                let from =
+                    (!existing.is_empty()).then(|| existing[rng.below(existing.len())].clone());
+                match (rng.below(20), from) {
+                    (0..=2, _) => {
+                        writeln!(stream, "D {path}").unwrap();
+                        remove(&mut tree, path);
+                    }
+                    (3..=5, Some(from)) if !path.starts_with(&from) && !from.starts_with(path) => {
+                        writeln!(stream, "R {from} {path}").unwrap();
+                        remove(&mut tree, &from);
+                        add(&mut tree, path);
+                    }
+                    (6, Some(from)) if !path.starts_with(&from) && !from.starts_with(path) => {
+                        writeln!(stream, "C {from} {path}").unwrap();
+                        add(&mut tree, path);
+                    }
+                    _ => {
+                        add(&mut tree, path);
+                        let content = &contents[rng.below(contents.len())];
+                        let mode = if rng.chance(10) { "100755" } else { "100644" };
+                        writeln!(
+                            stream,
+                            "M {mode} inline {path}\ndata {}\n{content}",
+                            content.len()
+                        )
+                        .unwrap();
+                    }
                 }
             }
             if i == 3 {
                 let submodule = "1".repeat(40);
                 writeln!(stream, "M 160000 {submodule} sub").unwrap();
             }
+            trees.push(tree);
             writeln!(stream).unwrap();
         }
         let mut tags = Vec::new();
@@ -585,6 +779,14 @@ mod tests {
         assert!(child.wait().unwrap().success());
         // A tag of a tag.
         run(dir, &["tag", "-a", "-m", "t", "t3", "t1"]);
+        run(
+            dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
         tags.push("t3".to_owned());
 
         let mut commits = vec![String::new(); count];
@@ -631,6 +833,63 @@ mod tests {
     }
 
     #[test]
+    fn lists_changed_paths_as_git_log_does() {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        let write = |path: &str, content: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        let long: String = (0..12).map(|n| format!("line {n}\n")).collect();
+        write("empty", "");
+        write("long", &long);
+        write("d/a", "a");
+        // Only the root commit has it.
+        write("untouched", "u");
+        run(dir, &["add", "."]);
+        run(dir, &["commit", "-q", "-m", "root"]);
+        // An empty file and a similar one renamed, a directory replaced
+        // by a file.
+        run(dir, &["mv", "empty", "moved"]);
+        run(dir, &["rm", "-q", "long"]);
+        write("similar", &long.replace("line 3", "changed"));
+        run(dir, &["rm", "-q", "-r", "d"]);
+        write("d", "now a file");
+        run(dir, &["add", "."]);
+        run(dir, &["commit", "-q", "-m", "renames"]);
+        // A merge, which changes nothing in `git log`.
+        run(dir, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+        write("side", "side");
+        run(dir, &["add", "."]);
+        run(dir, &["commit", "-q", "-m", "side"]);
+        run(dir, &["checkout", "-q", "main"]);
+        run(dir, &["merge", "-q", "--no-edit", "side"]);
+
+        let check = |when: &str| {
+            let (gitoxide, _) = Gitoxide::open(dir).unwrap();
+            let shell = Shell::open(dir).0;
+            let repo = gitoxide.repo.to_thread_local();
+            for (include, exclude) in [
+                (&["main"][..], &[][..]),
+                (&["main"][..], &["main~1"][..]),
+                (&["main~1"][..], &["main~2"][..]),
+            ] {
+                let limits = Limits::default();
+                assert_eq!(
+                    super::changed_paths(&repo, include, exclude, &limits).unwrap(),
+                    shell.changed_paths(include, exclude, &limits).unwrap(),
+                    "{include:?} ^{exclude:?} {when}"
+                );
+            }
+        };
+        check("by default");
+        run(dir, &["config", "diff.renames", "false"]);
+        run(dir, &["config", "log.showRoot", "false"]);
+        check("without renames or the root commit");
+    }
+
+    #[test]
     fn lists_random_histories_as_git_does() {
         for seed in 1..=12u64 {
             let tmp = init_repo();
@@ -653,6 +912,42 @@ mod tests {
                     _ => Limits::default(),
                 };
                 check(dir, &include, &exclude, &limits);
+            }
+            for _ in 0..10 {
+                let include: Vec<_> = (0..1 + rng.below(2))
+                    .map(|_| std::ffi::OsString::from(names[rng.below(names.len())]))
+                    .collect();
+                let exclude: Vec<_> = (0..rng.below(2))
+                    .map(|_| std::ffi::OsString::from(names[rng.below(names.len())]))
+                    .collect();
+                let include_str: Vec<&str> = include.iter().map(|r| r.to_str().unwrap()).collect();
+                let exclude_str: Vec<&str> = exclude.iter().map(|r| r.to_str().unwrap()).collect();
+                let limits = if rng.chance(30) {
+                    Limits::not_remote("origin")
+                } else {
+                    Limits::default()
+                };
+                let (gitoxide, _) = Gitoxide::open(dir).unwrap();
+                let shell = Shell::open(dir).0;
+                let repo = gitoxide.repo.to_thread_local();
+                assert_eq!(
+                    super::commits(&repo, &include, &exclude).unwrap(),
+                    shell.commits(&include, &exclude).unwrap(),
+                    "commits {include:?} ^{exclude:?}"
+                );
+                assert_eq!(
+                    super::changed_paths(&repo, &include_str, &exclude_str, &limits).unwrap(),
+                    shell
+                        .changed_paths(&include_str, &exclude_str, &limits)
+                        .unwrap(),
+                    "changed paths {include:?} ^{exclude:?} {limits:?}"
+                );
+                let commit = names[rng.below(names.len())];
+                assert_eq!(
+                    super::super::refs::remote_branches_containing(&repo, commit).unwrap(),
+                    shell.remote_branches_containing(commit).unwrap(),
+                    "branches containing {commit}"
+                );
             }
             let range = format!("{}..{}", commits[5], commits[30]);
             check(dir, &[&range], &[], &Limits::default());

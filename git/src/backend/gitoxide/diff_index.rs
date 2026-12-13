@@ -264,7 +264,7 @@ fn read_file(
 }
 
 /// `diff.renameLimit`, or Git's default.
-fn rename_limit(repo: &gix::Repository) -> usize {
+pub(super) fn rename_limit(repo: &gix::Repository) -> usize {
     repo.config_snapshot()
         .integer("diff.renameLimit")
         .and_then(|n| usize::try_from(n).ok())

@@ -225,6 +225,104 @@ pub(super) fn reflog(repo: &gix::Repository, name: &str) -> Result<Vec<String>, 
     Ok(ids)
 }
 
+/// The remote-tracking branches whose history has the commit `commit`
+/// names, as `git branch -r --contains <commit>` lists them, trimmed: in
+/// name order, without `refs/remotes/`, and a symbolic ref as `origin/HEAD
+/// -> origin/main`.
+///
+/// Unsupported with config that changes how Git lists them, for a commit
+/// that names nothing, which Git says is bad, and for a branch that isn't
+/// a commit.
+pub(super) fn remote_branches_containing(
+    repo: &gix::Repository,
+    commit: &str,
+) -> Result<Vec<String>, GixError> {
+    let config = repo.config_snapshot();
+    let always = |key| {
+        config
+            .string(key)
+            .is_some_and(|v| v.eq_ignore_ascii_case(b"always"))
+    };
+    if config.string("branch.sort").is_some()
+        || config.string("column.ui").is_some()
+        || config.string("column.branch").is_some()
+        || always("color.ui")
+        || always("color.branch")
+    {
+        return unsupported(Unsupported::Config);
+    }
+    let Some(id) = resolve(repo, OsStr::new(commit))? else {
+        return unsupported(Unsupported::Operation("revisions that name nothing"));
+    };
+    let id = gix::ObjectId::from_hex(id.as_bytes()).or_gix()?;
+    let Ok(target) = repo.find_object(id).or_gix()?.peel_to_commit() else {
+        return unsupported(Unsupported::Operation("--contains of what isn't a commit"));
+    };
+    let target = target.id;
+
+    let mut containing = Vec::new();
+    let mut reaches = Reaches {
+        repo,
+        target,
+        known_not: std::collections::HashSet::new(),
+    };
+    for r in list(repo, &["refs/remotes/"])? {
+        if r.kind != "commit" {
+            return unsupported(Unsupported::Operation(
+                "remote-tracking branches that aren't commits",
+            ));
+        }
+        let tip = gix::ObjectId::from_hex(r.id.as_bytes()).or_gix()?;
+        if !reaches.from(tip)? {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(&r.name) else {
+            return unsupported(Unsupported::Operation("ref names that aren't UTF-8"));
+        };
+        let short = name.strip_prefix("refs/remotes/").unwrap_or(name);
+        let reference = repo.find_reference(name).or_gix()?;
+        match reference.target() {
+            gix::refs::TargetRef::Symbolic(to) => {
+                let Ok(to) = to.as_bstr().to_str() else {
+                    return unsupported(Unsupported::Operation("ref names that aren't UTF-8"));
+                };
+                containing.push(format!("{short} -> {}", shorten(repo, to)?));
+            }
+            gix::refs::TargetRef::Object(_) => containing.push(short.to_owned()),
+        }
+    }
+    Ok(containing)
+}
+
+/// Whether commits reach `target` through their parents.
+struct Reaches<'r> {
+    repo: &'r gix::Repository,
+    target: gix::ObjectId,
+    /// Commits whose history doesn't have `target`.
+    known_not: std::collections::HashSet<gix::ObjectId>,
+}
+
+impl Reaches<'_> {
+    /// Whether `tip`'s history has the target, `tip` included.
+    fn from(&mut self, tip: gix::ObjectId) -> Result<bool, GixError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![tip];
+        while let Some(commit) = stack.pop() {
+            if commit == self.target {
+                return Ok(true);
+            }
+            if self.known_not.contains(&commit) || !seen.insert(commit) {
+                continue;
+            }
+            let found = self.repo.find_commit(commit).or_gix()?;
+            stack.extend(found.parent_ids().map(|p| p.detach()));
+        }
+        // Everything looked at leads elsewhere.
+        self.known_not.extend(seen);
+        Ok(false)
+    }
+}
+
 /// Whether the ref with the full name `name` exists.
 pub(super) fn exists(repo: &gix::Repository, name: &OsStr) -> Result<bool, GixError> {
     let Some(name) = name.to_str().filter(|name| name.starts_with("refs/")) else {
