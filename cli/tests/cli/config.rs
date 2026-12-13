@@ -728,7 +728,8 @@ fn gitoxide_only_runs_no_git() {
         .run()
         .ok();
     assert_eq!(
-        repo.git(["config", "--local", "filter.lfs.process"]).stdout(),
+        repo.git(["config", "--local", "filter.lfs.process"])
+            .stdout(),
         "git-lfs filter-process\n"
     );
     repo.write("a.txt", "a");
