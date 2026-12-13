@@ -23,6 +23,10 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 - Pushing a branch the remote already has no longer checks locks on files
   changed only on the remote's other branches. Someone else's lock on such a
   file could block the push with `lfs.locksverify` on.
+- Two commands downloading the same object at once, such as `git lfs fetch`
+  in two worktrees, no longer write over each other's partial download. The
+  second waits for the first, and one of them could fail with "can't save the
+  download".
 
 ## [0.18.0] - 2026-12-08
 

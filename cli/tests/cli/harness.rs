@@ -1128,7 +1128,7 @@ pub struct Cmd {
     stdin: Option<Vec<u8>>,
     output: OutputMode,
     /// When to send the command SIGINT, as Ctrl-C does.
-    interrupt_when: Option<Box<dyn Fn() -> bool>>,
+    interrupt_when: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 /// Where a [`Cmd`] writes its output.
@@ -1190,7 +1190,7 @@ impl Cmd {
 
     /// Send the command SIGINT, as Ctrl-C does, once `ready` is true.
     #[cfg(unix)]
-    pub fn interrupt_when(mut self, ready: impl Fn() -> bool + 'static) -> Self {
+    pub fn interrupt_when(mut self, ready: impl Fn() -> bool + Send + 'static) -> Self {
         self.interrupt_when = Some(Box::new(ready));
         self
     }

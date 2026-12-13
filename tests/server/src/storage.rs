@@ -102,6 +102,7 @@ fn get(state: &State, req: &Request, repo: &str, oid: &str) -> Resp {
     let mut byte_limit = 0;
     let mut gzip = false;
     let mut zstd = false;
+    let mut slow = false;
     let accepts_zstd = accepts_zstd(req.header("Accept-Encoding"));
 
     match handler {
@@ -177,6 +178,9 @@ fn get(state: &State, req: &Request, repo: &str, oid: &str) -> Resp {
                 data = b"not encoded".to_vec();
             }
         }
+        // Half the object, then the rest a second later, so another
+        // download can start in between. Ranges are ignored.
+        "storage-download-slow" => slow = true,
         "storage-download-encoding-zstd-retry-range" => {
             if let Some(resp) = range_response(req, &data) {
                 return resp;
@@ -214,7 +218,11 @@ fn get(state: &State, req: &Request, repo: &str, oid: &str) -> Resp {
 
     let full_length = data.len().to_string();
     let cut_short = byte_limit > 0 && byte_limit < data.len();
-    let mut resp = if cut_short {
+    let mut resp = if slow {
+        let mut resp = respond(code, &[], "");
+        *resp.body_mut() = Body::paused(data.into(), std::time::Duration::from_secs(1));
+        resp
+    } else if cut_short {
         data.truncate(byte_limit);
         let mut resp = respond(code, &[("Content-Length", full_length.as_str())], "");
         *resp.body_mut() = Body::cut_short(data.into());

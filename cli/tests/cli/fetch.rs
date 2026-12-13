@@ -1047,10 +1047,15 @@ fn fetch_that_cannot_save_a_download_says_why() {
         .unwrap_or_else(|| panic!("no line for the object\n{run}"));
     assert_eq!(
         lines[at + 1],
+        format!("  -> can't lock the partial download of {}", oid("a")),
+        "{run}"
+    );
+    assert_eq!(
+        lines[at + 2],
         format!("  -> opening file at {}", partial.display()),
         "{run}"
     );
-    assert!(lines[at + 2].starts_with("  -> Is a directory"), "{run}");
+    assert!(lines[at + 3].starts_with("  -> Is a directory"), "{run}");
 }
 
 /// On a branch that tracks a local branch, whose remote is `.`, `git lfs
@@ -1226,4 +1231,46 @@ fn fetch_prune_without_downloads() {
 
     repo.lfs(["fetch", "--prune"]).ok();
     repo.refute_local_object(&id);
+}
+
+/// Two fetches of the same object at once both succeed, and the object
+/// is intact. The server sends half the object and pauses, so the second
+/// fetch starts while the first is writing. It waits, then finds the
+/// object stored. Upstream fixed this in #3813 and #3826.
+#[test]
+fn fetch_twice_at_once() {
+    let t = Test::new();
+    let contents = "storage-download-slow";
+    let oid = oid(contents);
+    let repo =
+        crate::transfer_fixtures::pushed(&t, "fetch-twice", "fetch-twice", &[("a.dat", contents)]);
+    repo.remove_local_objects();
+    let part = repo.git_dir().join(format!("lfs/incomplete/{oid}.part"));
+
+    let first = repo.lfs_command().args(["fetch"]);
+    let (first, second) = std::thread::scope(|s| {
+        let first = s.spawn(move || first.run());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !part.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first fetch never started writing"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let second = repo
+            .lfs_command()
+            .env("GIT_TRACE", "1")
+            .args(["fetch"])
+            .run();
+        (first.join().unwrap(), second)
+    });
+    first.ok();
+    second
+        .ok()
+        .has(&format!(
+            "xfer: waiting for another process downloading \"{oid}\""
+        ))
+        .has(&format!("xfer: another process downloaded \"{oid}\""));
+    repo.assert_local_object(&oid, contents.len());
 }

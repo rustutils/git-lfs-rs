@@ -49,9 +49,11 @@ impl Request {
 
 pub(crate) type Resp = Response<Body>;
 
-/// A response body sent in one piece.
+/// A response body sent in one piece, or in two with a pause between.
 pub(crate) struct Body {
     data: Option<Bytes>,
+    /// The rest of the body, sent once the pause is over.
+    after_pause: Option<(Pin<Box<tokio::time::Sleep>>, Bytes)>,
     /// Fail after the data, so the connection is closed. That's how Go ends
     /// a response with fewer bytes than its `Content-Length`, and how the
     /// client sees that the body was cut short.
@@ -69,6 +71,19 @@ impl Body {
             data: Some(data),
             cut_short: true,
             flushed: false,
+            after_pause: None,
+        }
+    }
+
+    /// The first half of `data`, then the rest after `pause`.
+    pub(crate) fn paused(data: Bytes, pause: std::time::Duration) -> Self {
+        let mut first = data;
+        let rest = first.split_off(first.len() / 2);
+        Self {
+            data: Some(first),
+            cut_short: false,
+            flushed: false,
+            after_pause: Some((Box::pin(tokio::time::sleep(pause)), rest)),
         }
     }
 }
@@ -84,6 +99,13 @@ impl hyper::body::Body for Body {
         if let Some(data) = self.data.take().filter(|d| !d.is_empty()) {
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
+        if let Some((pause, _)) = &mut self.after_pause {
+            if pause.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            let (_, rest) = self.after_pause.take().unwrap();
+            return Poll::Ready(Some(Ok(Frame::data(rest))));
+        }
         if self.cut_short && !std::mem::replace(&mut self.flushed, true) {
             // hyper flushes when a body isn't ready.
             cx.waker().wake_by_ref();
@@ -96,12 +118,17 @@ impl hyper::body::Body for Body {
     }
 
     fn is_end_stream(&self) -> bool {
-        !self.cut_short && self.data.as_ref().is_none_or(Bytes::is_empty)
+        !self.cut_short
+            && self.after_pause.is_none()
+            && self.data.as_ref().is_none_or(Bytes::is_empty)
     }
 
     fn size_hint(&self) -> SizeHint {
         match &self.data {
-            Some(data) if !self.cut_short => SizeHint::with_exact(data.len() as u64),
+            Some(data) if !self.cut_short => {
+                let rest = self.after_pause.as_ref().map_or(0, |(_, rest)| rest.len());
+                SizeHint::with_exact((data.len() + rest) as u64)
+            }
             Some(_) => SizeHint::default(),
             None => SizeHint::with_exact(0),
         }
@@ -114,6 +141,7 @@ pub(crate) fn respond(status: u16, headers: &[(&str, &str)], body: impl Into<Byt
         data: Some(body.into()),
         cut_short: false,
         flushed: false,
+        after_pause: None,
     });
     *resp.status_mut() = StatusCode::from_u16(status).expect("valid status");
     if status == 416 {

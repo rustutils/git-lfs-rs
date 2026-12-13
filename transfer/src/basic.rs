@@ -3,8 +3,7 @@
 //!
 //! See `docs/api/basic-transfers.md`.
 
-use std::io::Write as _;
-use std::path::Path;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -13,7 +12,7 @@ use git_lfs_api::{
     send_with_redirects, trace_request, trace_response, verbose_header_line,
 };
 use git_lfs_pointer::{CopyError, Oid};
-use git_lfs_store::Store;
+use git_lfs_store::{Partial, Store, StoreError};
 use reqwest::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, RANGE,
 };
@@ -59,7 +58,9 @@ pub(crate) struct HttpJob<'a> {
 /// Stream-download `oid` from `action.href` into `store`.
 ///
 /// Bytes go to the store's `incomplete/<oid>.part` file, which moves into
-/// the store only once it hashes to `oid`. A partial file left by an
+/// the store only once it hashes to `oid`. The download locks the file
+/// first. If another process has it, this waits, and skips the download
+/// if the other process stored the object. A partial file left by an
 /// earlier attempt is resumed with a `Range` request, as in upstream's
 /// `tq/basic_download.go`:
 ///
@@ -76,6 +77,55 @@ pub(crate) async fn download(
     action: &Action,
     zstd_slot: Option<&ZstdSlot>,
 ) -> Result<u64, TransferError> {
+    match lock_partial(job).await? {
+        Some(partial) => download_into(job, action, zstd_slot, partial).await,
+        None => Ok(job.size),
+    }
+}
+
+/// Lock the partial download of the job's object, waiting while another
+/// process has it. Returns `None` if that process stored the object.
+async fn lock_partial(job: &HttpJob<'_>) -> Result<Option<Partial>, TransferError> {
+    let oid = job.oid;
+    let size = job.size;
+    let mut waited = false;
+    loop {
+        let store = job.store.clone();
+        let locked = tokio::task::spawn_blocking(move || {
+            let partial = store.try_lock_partial(oid)?;
+            let stored = waited && partial.is_some() && store.contains_with_size(oid, size);
+            Ok::<_, StoreError>((partial, stored))
+        })
+        .await
+        .map_err(TransferError::Task)?
+        .map_err(TransferError::LockDownload)?;
+        match locked {
+            (Some(_), true) => {
+                log::trace!("xfer: another process downloaded \"{oid}\"");
+                return Ok(None);
+            }
+            (Some(partial), false) => return Ok(Some(partial)),
+            (None, _) => {}
+        }
+        if !waited {
+            log::trace!("xfer: waiting for another process downloading \"{oid}\"");
+            waited = true;
+        }
+        let pause = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Ok(())
+        };
+        until_cancelled(job.cancel, pause).await?;
+    }
+}
+
+/// Download into `partial`, which this process has locked.
+async fn download_into(
+    job: &HttpJob<'_>,
+    action: &Action,
+    zstd_slot: Option<&ZstdSlot>,
+    partial: Partial,
+) -> Result<u64, TransferError> {
     let HttpJob {
         clients,
         oid,
@@ -88,16 +138,17 @@ pub(crate) async fn download(
     let extra_headers = job.config.extra_headers.as_ref();
     let encoding = job.config.download_encoding.as_ref();
     let expected = oid;
-    let partial_path = store.incomplete_path(expected);
 
     // A partial file at least `size` long can't be resumed: it may be
     // corrupt, and `bytes=<size>-<size-1>` is not a valid range.
-    if let Ok(m) = std::fs::metadata(&partial_path)
+    if let Ok(m) = partial.file().metadata()
         && m.len() >= size
     {
-        let _ = std::fs::remove_file(&partial_path);
+        let _ = partial.file().set_len(0);
     }
-    let resume_offset: Option<u64> = std::fs::metadata(&partial_path)
+    let resume_offset: Option<u64> = partial
+        .file()
+        .metadata()
         .ok()
         .map(|m| m.len())
         .filter(|&n| n > 0 && n < size);
@@ -182,8 +233,8 @@ pub(crate) async fn download(
         log::trace!(
             "xfer: server rejected resume download request for \"{oid}\" from byte {offset}; re-downloading from start"
         );
-        let _ = std::fs::remove_file(&partial_path);
-        return Box::pin(download(job, action, zstd_slot)).await;
+        let _ = partial.file().set_len(0);
+        return Box::pin(download_into(job, action, zstd_slot, partial)).await;
     }
 
     check_status(&resp, &action.href)?;
@@ -198,8 +249,8 @@ pub(crate) async fn download(
         log::trace!(
             "xfer: failed to resume download for \"{oid}\" from byte {offset}: unexpected Content-Range. Re-downloading from start"
         );
-        let _ = std::fs::remove_file(&partial_path);
-        return Box::pin(download(job, action, zstd_slot)).await;
+        let _ = partial.file().set_len(0);
+        return Box::pin(download_into(job, action, zstd_slot, partial)).await;
     }
 
     let server_resumed = matches!((resume_offset, resp.status().as_u16()), (Some(_), 206),);
@@ -236,14 +287,12 @@ pub(crate) async fn download(
         log::trace!("http: decompressing zstd-encoded response");
     }
 
-    let partial_path_owned = partial_path.clone();
     let store_for_blocking = store.clone();
     let zstd_slot = zstd_slot.cloned();
     let written = tokio::task::spawn_blocking(move || -> Result<u64, TransferError> {
-        store_for_blocking.prepare_incomplete_dir()?;
         if gzipped {
             let mut body = flate2::read::GzDecoder::new(bridge);
-            write_partial(&partial_path_owned, server_resumed, &mut body)?;
+            write_partial(&partial, server_resumed, &mut body)?;
         } else if zstd {
             let reused = zstd_slot.as_ref().and_then(|s| s.lock().unwrap().take());
             let frame = reused.unwrap_or_else(|| {
@@ -251,17 +300,16 @@ pub(crate) async fn download(
                 FrameDecoder::new()
             });
             let mut body = ZstdFrames::new(bridge, frame).map_err(TransferError::ReadBody)?;
-            let written = write_partial(&partial_path_owned, server_resumed, &mut body);
+            let written = write_partial(&partial, server_resumed, &mut body);
             if let (Some(slot), Some(frame)) = (&zstd_slot, body.into_decoder()) {
                 *slot.lock().unwrap() = Some(frame);
             }
             written?;
         } else {
             let mut body = bridge;
-            write_partial(&partial_path_owned, server_resumed, &mut body)?;
+            write_partial(&partial, server_resumed, &mut body)?;
         }
-        let (actual, total) =
-            hash_file(&partial_path_owned).map_err(TransferError::SaveDownload)?;
+        let (actual, total) = hash_partial(&partial).map_err(TransferError::SaveDownload)?;
         if actual != expected {
             return Err(TransferError::Corrupt {
                 expected,
@@ -269,7 +317,10 @@ pub(crate) async fn download(
                 written: total,
             });
         }
-        store_for_blocking.commit_partial(expected, &partial_path_owned)?;
+        // Still locked, so that no other process writes to the file
+        // after it's in the store.
+        store_for_blocking.commit_partial(expected, partial.path())?;
+        drop(partial);
         Ok(total)
     })
     .await
@@ -433,21 +484,21 @@ fn title_case_header(name: &str) -> String {
     out
 }
 
-/// Copy `src` into `path`, appending or replacing the existing content.
+/// Copy `src` into `partial`, appending or replacing the existing content.
 fn write_partial(
-    path: &Path,
+    partial: &Partial,
     append: bool,
     src: &mut impl std::io::Read,
 ) -> Result<(), TransferError> {
-    let save = |action, e| TransferError::SaveDownload(FileError::new(action, path, e));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true);
-    if append {
-        opts.append(true);
+    let save = |action, e| TransferError::SaveDownload(FileError::new(action, partial.path(), e));
+    let mut file = partial.file();
+    let start = if append {
+        SeekFrom::End(0)
     } else {
-        opts.truncate(true);
-    }
-    let mut file = opts.open(path).map_err(|e| save(FileAction::Open, e))?;
+        file.set_len(0).map_err(|e| save(FileAction::Write, e))?;
+        SeekFrom::Start(0)
+    };
+    file.seek(start).map_err(|e| save(FileAction::Write, e))?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = src.read(&mut buf).map_err(TransferError::ReadBody)?;
@@ -461,12 +512,13 @@ fn write_partial(
     Ok(())
 }
 
-/// Hash the file at `path`, and return its size.
-fn hash_file(path: &Path) -> Result<(Oid, u64), FileError> {
-    let mut file =
-        std::fs::File::open(path).map_err(|e| FileError::new(FileAction::Open, path, e))?;
+/// Hash `partial`, and return its size.
+fn hash_partial(partial: &Partial) -> Result<(Oid, u64), FileError> {
+    let read = |e| FileError::new(FileAction::Read, partial.path(), e);
+    let mut file = partial.file();
+    file.seek(SeekFrom::Start(0)).map_err(read)?;
     git_lfs_pointer::copy_and_hash(&mut file, &mut std::io::sink()).map_err(|e| match e {
-        CopyError::Read(e) | CopyError::Write(e) => FileError::new(FileAction::Read, path, e),
+        CopyError::Read(e) | CopyError::Write(e) => read(e),
     })
 }
 

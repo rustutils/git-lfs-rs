@@ -998,6 +998,7 @@ dependencies = [
  "git-lfs-pointer",
  "log",
  "rustix",
+ "same-file",
  "tempfile",
  "thiserror",
 ]

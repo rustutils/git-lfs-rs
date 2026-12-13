@@ -48,6 +48,7 @@ const CONTENT_HANDLERS: &[&str] = &[
     "storage-download-encoding-zstd-1",
     "storage-download-encoding-zstd-2",
     "storage-download-encoding-zstd-3",
+    "storage-download-slow",
     "send-verify-action",
     "send-deprecated-links",
     "redirect-storage-upload",

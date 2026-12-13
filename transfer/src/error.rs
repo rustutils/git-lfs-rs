@@ -55,6 +55,11 @@ pub enum TransferError {
     #[error("can't save the download")]
     SaveDownload(#[source] FileError),
 
+    /// The partial download couldn't be locked, so the download couldn't
+    /// start.
+    #[error("can't save the download")]
+    LockDownload(#[source] StoreError),
+
     /// The object to upload couldn't be read.
     #[error("can't read the object to upload")]
     ReadUpload(#[source] FileError),
@@ -359,6 +364,7 @@ impl TransferError {
             TransferError::ServerObject(_)
             | TransferError::NoDownloadAction
             | TransferError::Store(_)
+            | TransferError::LockDownload(_)
             | TransferError::Corrupt { .. }
             | TransferError::NotInResponse
             | TransferError::UnsupportedHashAlgo(_)

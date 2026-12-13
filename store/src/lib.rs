@@ -10,7 +10,9 @@
 //! so an interrupted write never leaves a partial object.
 //!
 //! Resumable downloads instead write to [`Store::incomplete_path`] and move
-//! the finished file into place with [`Store::commit_partial`].
+//! the finished file into place with [`Store::commit_partial`]. A download
+//! locks its file first with [`Store::try_lock_partial`], so that two
+//! processes downloading the same object don't write it at once.
 //!
 //! [`Store::with_references`] adds other stores to fall back on, such as the
 //! source of a `git clone --shared`. [`Store::with_shared_repository`] sets
@@ -184,6 +186,13 @@ pub enum StoreError {
         #[source]
         source: FileError,
     },
+    /// The partial download of an object couldn't be opened or locked.
+    #[error("can't lock the partial download of {oid}")]
+    LockPartial {
+        oid: Oid,
+        #[source]
+        source: FileError,
+    },
     /// The content to store couldn't be read.
     #[error("can't read the content to store")]
     Read {
@@ -206,7 +215,8 @@ impl StoreError {
             | Self::Insert { source }
             | Self::InsertObject { source, .. }
             | Self::List { source }
-            | Self::PrepareIncomplete { source } => Some(source),
+            | Self::PrepareIncomplete { source }
+            | Self::LockPartial { source, .. } => Some(source),
             Self::Read { .. } | Self::HashMismatch { .. } => None,
         }
     }
@@ -215,6 +225,28 @@ impl StoreError {
     pub fn is_not_found(&self) -> bool {
         self.file_error()
             .is_some_and(|e| e.io_error().kind() == io::ErrorKind::NotFound)
+    }
+}
+
+/// A partial download that this process has locked.
+///
+/// Read and write it through [`Partial::file`]. On Windows, the lock keeps
+/// other handles from reading or writing it.
+#[derive(Debug)]
+pub struct Partial {
+    handle: same_file::Handle,
+    path: PathBuf,
+}
+
+impl Partial {
+    /// The open file.
+    pub fn file(&self) -> &File {
+        self.handle.as_file()
+    }
+
+    /// Where it is, for [`Store::commit_partial`] and error messages.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -249,6 +281,8 @@ pub enum FileAction {
     SetPermissions,
     /// Listing a directory.
     ReadDir,
+    /// Locking a file.
+    Lock,
 }
 
 impl FileError {
@@ -288,6 +322,7 @@ impl FileError {
             FileAction::Rename { to } => format!("moving {path} to {}", to.display()),
             FileAction::SetPermissions => format!("setting the permissions of {path}"),
             FileAction::ReadDir => format!("listing directory {path}"),
+            FileAction::Lock => format!("locking {path}"),
         }
     }
 }
@@ -348,6 +383,45 @@ impl Store {
     /// The file may not exist.
     pub fn incomplete_path(&self, oid: Oid) -> PathBuf {
         self.incomplete_dir().join(format!("{oid}.part"))
+    }
+
+    /// Lock the partial download of `oid`, to write it.
+    ///
+    /// The file is created if it doesn't exist. Returns `None` if another
+    /// process has it, or moved it into the store while this one locked it.
+    /// Try again later then, and check whether the object is in the store
+    /// before downloading it.
+    ///
+    /// The lock is held until the [`Partial`] is dropped, so keep it until
+    /// the download is moved into the store with [`Store::commit_partial`].
+    pub fn try_lock_partial(&self, oid: Oid) -> Result<Option<Partial>, StoreError> {
+        self.prepare_incomplete_dir()?;
+        let path = self.incomplete_path(oid);
+        let error = |action, source| StoreError::LockPartial {
+            oid,
+            source: FileError::new(action, &path, source),
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| error(FileAction::Open, e))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(error(FileAction::Lock, e)),
+        }
+        let handle = same_file::Handle::from_file(file).map_err(|e| error(FileAction::Lock, e))?;
+        // The process that had it may have moved it into the store between
+        // the open and the lock.
+        match same_file::Handle::from_path(&path) {
+            Ok(at_path) if at_path == handle => Ok(Some(Partial { handle, path })),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(error(FileAction::Open, e)),
+        }
     }
 
     /// Move a finished download into the store.
@@ -1150,5 +1224,24 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
 
         assert_eq!(store.objects().unwrap(), [(oid, 2)]);
+    }
+
+    /// A partial download can be locked by one holder at a time. Once it's
+    /// committed, the next lock gets a new, empty file.
+    #[test]
+    fn a_partial_download_is_locked_until_dropped() {
+        use std::io::Write as _;
+
+        let (_tmp, store) = fixture();
+        let oid: Oid = ABC_OID_HEX.parse().unwrap();
+        let partial = store.try_lock_partial(oid).unwrap().unwrap();
+        assert!(store.try_lock_partial(oid).unwrap().is_none());
+
+        partial.file().write_all(b"abc").unwrap();
+        store.commit_partial(oid, partial.path()).unwrap();
+
+        let next = store.try_lock_partial(oid).unwrap().unwrap();
+        assert_eq!(next.file().metadata().unwrap().len(), 0);
+        assert_eq!(std::fs::read(store.object_path(oid)).unwrap(), b"abc");
     }
 }
