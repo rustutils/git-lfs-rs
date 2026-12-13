@@ -19,6 +19,7 @@ mod index;
 mod nogit;
 mod objects;
 mod refs;
+mod rev_list;
 
 use super::{Backend, DiffSide, HeaderReader, LogPointers, ObjectReader, Shell};
 use crate::config::{ConfigList, ConfigScope};
@@ -577,8 +578,10 @@ impl Backend for Gitoxide {
         exclude: &[&str],
         limits: &Limits,
     ) -> Result<Vec<RevListEntry>, BackendError> {
-        self.git("walking history")?
-            .rev_list_objects(include, exclude, limits)
+        let entries = rev_list::objects(&self.repo.to_thread_local(), include, exclude, limits);
+        self.or_git("rev-list --objects", entries, || {
+            self.shell.rev_list_objects(include, exclude, limits)
+        })
     }
 
     fn commits(

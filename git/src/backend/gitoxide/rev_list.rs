@@ -1,0 +1,663 @@
+//! The objects reachable from some commits and not from others, listed
+//! with gix as `git rev-list --objects` lists them.
+//!
+//! The order and the names matter: the first path a blob is found at is
+//! the one its pointer is reported with. So this follows Git's walk in
+//! `revision.c` and `list-objects.c` step by step, rather than walking
+//! the history some other way. Commits come newest first by committer
+//! date, with ties in the order they were found. When commits are
+//! excluded, Git stops once only excluded ones are left, which with
+//! clock skew can list a commit an excluded one reaches, and so does
+//! this. An excluded commit's objects are left out only where it's the
+//! parent of a listed one.
+
+use std::collections::{HashMap, VecDeque};
+
+use gix::ObjectId;
+use gix::bstr::{BString, ByteSlice};
+
+use super::{OrGix, refs, unsupported};
+use crate::rev_list::{Limits, RevListEntry};
+use crate::{GixError, Unsupported};
+
+/// Commits found, but not listed yet.
+const SEEN: u8 = 1;
+/// Excluded, or reached from an excluded commit.
+const UNINTERESTING: u8 = 2;
+/// A commit whose parents have been queued.
+const ADDED: u8 = 4;
+
+/// How many more excluded commits Git looks at once only excluded ones
+/// are left, in case clock skew hides an included one behind them.
+const SLOP: u32 = 5;
+
+/// What the walk needs of a commit.
+struct Commit {
+    date: i64,
+    parents: Vec<ObjectId>,
+    tree: ObjectId,
+}
+
+/// A revision to start from, or to exclude.
+struct Tip {
+    id: ObjectId,
+    exclude: bool,
+}
+
+/// Every object reachable from `include` and not from `exclude`, within
+/// `limits`, as `git rev-list --objects --do-walk <limits> --stdin` lists
+/// them with `include` and then `exclude` on its input, each `exclude`
+/// after a `^`.
+///
+/// An include can be a range, `a..b`. Unsupported for other revision
+/// syntax Git reads differently, a name that names nothing, which Git
+/// says is bad, and where Git's history differs from the objects: a
+/// shallow clone, grafts and replaced objects. Also for a ref that
+/// doesn't lead to a commit, linked worktrees with `limits.all`, whose
+/// `HEAD`s Git starts from too, and excludes with `limits.no_walk`.
+pub(super) fn objects(
+    repo: &gix::Repository,
+    include: &[&str],
+    exclude: &[&str],
+    limits: &Limits,
+) -> Result<Vec<RevListEntry>, GixError> {
+    trace(limits);
+    if repo.is_shallow().or_gix()? {
+        return unsupported(Unsupported::Operation("shallow clones"));
+    }
+    if repo.git_dir().join("info/grafts").exists()
+        || repo.common_dir().join("info/grafts").exists()
+        || !refs::list(repo, &["refs/replace/"])?.is_empty()
+    {
+        return unsupported(Unsupported::Operation("grafts and replaced objects"));
+    }
+
+    // In Git's order: the options first, then each line of input.
+    let mut tips = Vec::new();
+    if limits.all {
+        if !repo.worktrees().or_gix()?.is_empty() {
+            return unsupported(Unsupported::Operation("--all with linked worktrees"));
+        }
+        for r in refs::list(repo, &[])? {
+            tips.push(Tip {
+                id: ObjectId::from_hex(r.id.as_bytes()).or_gix()?,
+                exclude: false,
+            });
+        }
+        if let Ok(head) = repo.head_id() {
+            tips.push(Tip {
+                id: head.detach(),
+                exclude: false,
+            });
+        }
+    }
+    if let Some(remote) = &limits.not_remote {
+        if remote.contains(['*', '?', '[', '\\']) {
+            return unsupported(Unsupported::Operation("remote names with globs"));
+        }
+        // Git adds `/*`, and its `*` matches across `/`.
+        for r in refs::list(repo, &[&format!("refs/remotes/{remote}/")])? {
+            tips.push(Tip {
+                id: ObjectId::from_hex(r.id.as_bytes()).or_gix()?,
+                exclude: true,
+            });
+        }
+    }
+    for rev in include {
+        match rev.split_once("..") {
+            Some((from, to)) => {
+                if to.starts_with('.') {
+                    return unsupported(Unsupported::Operation("symmetric ranges"));
+                }
+                let side = |rev: &str| if rev.is_empty() { "HEAD" } else { rev }.to_owned();
+                tips.push(tip(repo, &side(from), true)?);
+                tips.push(tip(repo, &side(to), false)?);
+            }
+            None => match rev.strip_prefix('^') {
+                Some(rev) => tips.push(tip(repo, rev, true)?),
+                None => tips.push(tip(repo, rev, false)?),
+            },
+        }
+    }
+    for rev in exclude {
+        tips.push(tip(repo, rev, true)?);
+    }
+    if limits.no_walk && tips.iter().any(|t| t.exclude) {
+        return unsupported(Unsupported::Operation("--no-walk with excludes"));
+    }
+
+    let mut walk = Walk {
+        repo,
+        flags: HashMap::new(),
+        commits: HashMap::new(),
+        pending: Vec::new(),
+        out: Vec::new(),
+    };
+    walk.run(&tips, limits.no_walk)?;
+    Ok(walk.out)
+}
+
+/// Trace the walk as the `git rev-list` it stands in for, so that
+/// `GIT_TRACE` shows what was walked as it does with Git.
+fn trace(limits: &Limits) {
+    let mut line = String::from("gitoxide: rev-list --objects --do-walk");
+    if limits.all {
+        line.push_str(" --all");
+    }
+    if limits.no_walk {
+        line.push_str(" --no-walk");
+    }
+    if let Some(remote) = &limits.not_remote {
+        line.push_str(" --not --remotes=");
+        line.push_str(remote);
+    }
+    line.push_str(" --stdin --");
+    log::trace!("{line}");
+}
+
+/// The object `rev` names, to start from or exclude.
+fn tip(repo: &gix::Repository, rev: &str, exclude: bool) -> Result<Tip, GixError> {
+    if rev.starts_with('-') {
+        return unsupported(Unsupported::Operation("options on rev-list's input"));
+    }
+    match refs::resolve(repo, rev.as_ref())? {
+        Some(id) => Ok(Tip {
+            id: ObjectId::from_hex(id.as_bytes()).or_gix()?,
+            exclude,
+        }),
+        // Git says it's a bad revision.
+        None => unsupported(Unsupported::Operation("revisions that name nothing")),
+    }
+}
+
+/// The state of a walk: Git's object flags, and what it has read.
+struct Walk<'r> {
+    repo: &'r gix::Repository,
+    flags: HashMap<ObjectId, u8>,
+    /// The commits read so far. Git only knows a commit's parents once
+    /// it has read it, which decides how far an exclusion spreads.
+    commits: HashMap<ObjectId, Commit>,
+    /// Tags, then root trees, to list after the commits, with names.
+    pending: Vec<(ObjectId, BString)>,
+    out: Vec<RevListEntry>,
+}
+
+impl Walk<'_> {
+    fn has(&self, id: ObjectId, flag: u8) -> bool {
+        self.flags.get(&id).is_some_and(|f| f & flag != 0)
+    }
+
+    fn set(&mut self, id: ObjectId, flag: u8) {
+        *self.flags.entry(id).or_default() |= flag;
+    }
+
+    /// Read the commit `id`, if it hasn't been.
+    fn parse(&mut self, id: ObjectId) -> Result<&Commit, GixError> {
+        if !self.commits.contains_key(&id) {
+            let commit = self.repo.find_commit(id).or_gix()?;
+            let parsed = Commit {
+                date: commit.time().or_gix()?.seconds,
+                parents: commit.parent_ids().map(|p| p.detach()).collect(),
+                tree: commit.tree_id().or_gix()?.detach(),
+            };
+            self.commits.insert(id, parsed);
+        }
+        Ok(&self.commits[&id])
+    }
+
+    fn date(&self, id: ObjectId) -> i64 {
+        self.commits[&id].date
+    }
+
+    /// The parents of `id`, if it has been read.
+    fn parents_if_read(&self, id: ObjectId) -> Vec<ObjectId> {
+        self.commits
+            .get(&id)
+            .map(|c| c.parents.clone())
+            .unwrap_or_default()
+    }
+
+    /// Insert `id` before the first commit in `list` that's older, as
+    /// Git's `commit_list_insert_by_date` does.
+    fn insert_by_date(&self, list: &mut VecDeque<ObjectId>, id: ObjectId) {
+        let date = self.date(id);
+        let at = list
+            .iter()
+            .position(|c| self.date(*c) < date)
+            .unwrap_or(list.len());
+        list.insert(at, id);
+    }
+
+    /// Exclude the ancestors of `id` that have been read, as Git's
+    /// `mark_parents_uninteresting` does.
+    fn mark_parents_uninteresting(&mut self, id: ObjectId) {
+        let mut stack = vec![id];
+        while let Some(commit) = stack.pop() {
+            for parent in self.parents_if_read(commit) {
+                if self.has(parent, UNINTERESTING) {
+                    continue;
+                }
+                self.set(parent, UNINTERESTING);
+                stack.push(parent);
+            }
+        }
+    }
+
+    /// Queue the parents of `id` in `list`, as Git's `process_parents`
+    /// does.
+    fn process_parents(
+        &mut self,
+        id: ObjectId,
+        list: &mut VecDeque<ObjectId>,
+    ) -> Result<(), GixError> {
+        if self.has(id, ADDED) {
+            return Ok(());
+        }
+        self.set(id, ADDED);
+        let excluded = self.has(id, UNINTERESTING);
+        for parent in self.commits[&id].parents.clone() {
+            if excluded {
+                self.set(parent, UNINTERESTING);
+            }
+            self.parse(parent)?;
+            if excluded {
+                self.mark_parents_uninteresting(parent);
+            }
+            if !self.has(parent, SEEN) {
+                self.set(parent, SEEN);
+                self.insert_by_date(list, parent);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every commit in `list` is excluded.
+    fn everybody_uninteresting(&self, list: &VecDeque<ObjectId>) -> bool {
+        list.iter().all(|c| self.has(*c, UNINTERESTING))
+    }
+
+    /// The commits to list, as Git's `limit_list` finds them where some
+    /// are excluded.
+    fn limit_list(&mut self, mut list: VecDeque<ObjectId>) -> Result<Vec<ObjectId>, GixError> {
+        let mut found = Vec::new();
+        let mut date = i64::MAX;
+        let mut slop = SLOP;
+        while let Some(commit) = list.pop_front() {
+            self.process_parents(commit, &mut list)?;
+            if self.has(commit, UNINTERESTING) {
+                self.mark_parents_uninteresting(commit);
+                // Git's `still_interesting`.
+                slop = match list.front() {
+                    None => 0,
+                    Some(next) if date <= self.date(*next) => SLOP,
+                    Some(_) if !self.everybody_uninteresting(&list) => SLOP,
+                    Some(_) => slop - 1,
+                };
+                if slop == 0 {
+                    break;
+                }
+                continue;
+            }
+            date = self.date(commit);
+            found.push(commit);
+        }
+        Ok(found)
+    }
+
+    /// Exclude everything in the tree `id`, as Git's
+    /// `mark_tree_uninteresting` does.
+    fn mark_tree_uninteresting(&mut self, id: ObjectId) -> Result<(), GixError> {
+        if self.has(id, UNINTERESTING) {
+            return Ok(());
+        }
+        self.set(id, UNINTERESTING);
+        for (mode, entry, _) in self.entries(id)? {
+            if mode.is_tree() {
+                self.mark_tree_uninteresting(entry)?;
+            } else if !mode.is_commit() {
+                self.set(entry, UNINTERESTING);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries of the tree `id`, in its order.
+    fn entries(
+        &self,
+        id: ObjectId,
+    ) -> Result<Vec<(gix::objs::tree::EntryMode, ObjectId, BString)>, GixError> {
+        let tree = self.repo.find_tree(id).or_gix()?;
+        let decoded = tree.decode().or_gix()?;
+        Ok(decoded
+            .entries
+            .iter()
+            .map(|e| (e.mode, e.oid.to_owned(), e.filename.to_owned()))
+            .collect())
+    }
+
+    fn show(&mut self, id: ObjectId, name: Option<&[u8]>) {
+        // Git stops a name at a newline.
+        let name = name.map(|name| {
+            let end = name.find_byte(b'\n').unwrap_or(name.len());
+            crate::path_from_bytes(&name[..end])
+        });
+        self.out.push(RevListEntry {
+            oid: id.to_hex().to_string(),
+            name,
+        });
+    }
+
+    /// List the tree `id` at `path`, then what's in it, as Git's
+    /// `process_tree` does.
+    fn process_tree(&mut self, id: ObjectId, path: &[u8]) -> Result<(), GixError> {
+        if self.has(id, UNINTERESTING | SEEN) {
+            return Ok(());
+        }
+        let entries = self.entries(id)?;
+        self.set(id, SEEN);
+        self.show(id, Some(path));
+        for (mode, entry, name) in entries {
+            let mut child = path.to_vec();
+            if !child.is_empty() {
+                child.push(b'/');
+            }
+            child.extend_from_slice(&name);
+            if mode.is_tree() {
+                self.process_tree(entry, &child)?;
+            } else if !mode.is_commit() && !self.has(entry, UNINTERESTING | SEEN) {
+                self.set(entry, SEEN);
+                self.show(entry, Some(&child));
+            }
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, tips: &[Tip], no_walk: bool) -> Result<(), GixError> {
+        // Git flags each object as it reads the arguments, before it
+        // handles any of them.
+        for tip in tips {
+            if tip.exclude {
+                self.set(tip.id, UNINTERESTING);
+            }
+        }
+        // Git's `handle_commit`, for each in turn.
+        let mut list = Vec::new();
+        let mut limited = false;
+        for tip in tips {
+            let mut id = tip.id;
+            // As Git does, by the flags of the object given, all along
+            // a chain of tags.
+            let excluded = self.has(id, UNINTERESTING);
+            loop {
+                let object = self.repo.find_object(id).or_gix()?;
+                match object.kind {
+                    gix::object::Kind::Tag => {
+                        let tag = object.into_tag();
+                        let decoded = tag.decode().or_gix()?;
+                        if !excluded {
+                            self.pending.push((id, decoded.name.to_owned()));
+                        }
+                        id = ObjectId::from_hex(decoded.target).or_gix()?;
+                        if excluded {
+                            self.set(id, UNINTERESTING);
+                        }
+                    }
+                    gix::object::Kind::Commit => break,
+                    _ => return unsupported(Unsupported::Operation("refs to trees and blobs")),
+                }
+            }
+            self.parse(id)?;
+            if excluded {
+                self.mark_parents_uninteresting(id);
+                limited = true;
+            }
+            if !self.has(id, SEEN) {
+                self.set(id, SEEN);
+                list.push(id);
+            }
+        }
+        // Newest first. The sort is stable, as Git's is.
+        list.sort_by_key(|id| std::cmp::Reverse(self.date(*id)));
+        let mut list: VecDeque<ObjectId> = list.into();
+
+        let mut listed = Vec::new();
+        if no_walk {
+            listed.extend(list);
+        } else if limited {
+            let found = self.limit_list(list)?;
+            // Git's `mark_edges_uninteresting`: the trees of excluded
+            // parents.
+            for &commit in &found {
+                if self.has(commit, UNINTERESTING) {
+                    let tree = self.commits[&commit].tree;
+                    self.mark_tree_uninteresting(tree)?;
+                    continue;
+                }
+                for parent in self.commits[&commit].parents.clone() {
+                    if self.has(parent, UNINTERESTING) {
+                        let tree = self.parse(parent)?.tree;
+                        self.mark_tree_uninteresting(tree)?;
+                    }
+                }
+            }
+            listed.extend(found);
+        } else {
+            while let Some(commit) = list.pop_front() {
+                self.process_parents(commit, &mut list)?;
+                listed.push(commit);
+            }
+        }
+
+        for commit in listed {
+            // Excluded since it was found.
+            if self.has(commit, UNINTERESTING) {
+                continue;
+            }
+            let tree = self.commits[&commit].tree;
+            self.pending.push((tree, BString::default()));
+            self.show(commit, None);
+        }
+        for (id, name) in std::mem::take(&mut self.pending) {
+            if self.has(id, UNINTERESTING | SEEN) {
+                continue;
+            }
+            if self.repo.find_header(id).or_gix()?.kind() == gix::object::Kind::Tag {
+                self.set(id, SEEN);
+                self.show(id, Some(&name));
+            } else {
+                self.process_tree(id, &name)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use super::super::Gitoxide;
+    use crate::backend::{Backend, Shell};
+    use crate::rev_list::Limits;
+    use crate::tests::commit_helper::{init_repo, run};
+
+    /// A small deterministic generator, so a failure can be run again.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn chance(&mut self, percent: usize) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    /// Build a random history in `dir` with `git fast-import`, and return
+    /// its commits, oldest first, and the names of its tags.
+    ///
+    /// Merges, commit dates that tie or go back in time, the same content
+    /// at several paths, deletions, a submodule, annotated tags and a tag
+    /// of a tag, branches and remote-tracking branches.
+    fn random_history(dir: &Path, rng: &mut Rng, count: usize) -> (Vec<String>, Vec<String>) {
+        let paths = ["a", "d/b", "d/e/c", "f", "g/h", "g/i/j"];
+        let contents = ["1", "2", "3", "4"];
+        let mut stream = String::new();
+        let mut date = 1_600_000_000;
+        for i in 1..=count {
+            date = match rng.below(10) {
+                0 | 1 => date,
+                2 => date - 1000 - rng.below(5000) as i64,
+                _ => date + 100,
+            };
+            let branch = if rng.chance(30) { "side" } else { "main" };
+            writeln!(stream, "commit refs/heads/{branch}").unwrap();
+            writeln!(stream, "mark :{i}").unwrap();
+            writeln!(stream, "committer A <a@example.com> {date} +0000").unwrap();
+            writeln!(stream, "data 2\nc\n").unwrap();
+            if i > 1 {
+                // Mostly recent parents, so the history is long and thin.
+                let first = i - 1 - rng.below((i - 1).min(4));
+                writeln!(stream, "from :{first}").unwrap();
+                if i > 2 && rng.chance(20) {
+                    let other = 1 + rng.below(i - 1);
+                    if other != first {
+                        writeln!(stream, "merge :{other}").unwrap();
+                    }
+                }
+            }
+            for _ in 0..1 + rng.below(2) {
+                let path = paths[rng.below(paths.len())];
+                if rng.chance(15) {
+                    writeln!(stream, "D {path}").unwrap();
+                } else {
+                    let content = contents[rng.below(contents.len())];
+                    writeln!(stream, "M 100644 inline {path}\ndata 1\n{content}").unwrap();
+                }
+            }
+            if i == 3 {
+                let submodule = "1".repeat(40);
+                writeln!(stream, "M 160000 {submodule} sub").unwrap();
+            }
+            writeln!(stream).unwrap();
+        }
+        let mut tags = Vec::new();
+        for (n, name) in ["t1", "t2"].iter().enumerate() {
+            let mark = 1 + rng.below(count);
+            writeln!(
+                stream,
+                "tag {name}\nfrom :{mark}\ntagger A <a@example.com> {} +0000\ndata 2\nt\n",
+                date + n as i64
+            )
+            .unwrap();
+            tags.push((*name).to_owned());
+        }
+        for name in ["b1", "b2"] {
+            let mark = 1 + rng.below(count);
+            writeln!(stream, "reset refs/heads/{name}\nfrom :{mark}\n").unwrap();
+        }
+        for name in ["main", "old"] {
+            let mark = 1 + rng.below(count);
+            writeln!(stream, "reset refs/remotes/origin/{name}\nfrom :{mark}\n").unwrap();
+        }
+        let marks = dir.join(".git/marks");
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["fast-import", "--quiet", "--date-format=raw"])
+            .arg(format!("--export-marks={}", marks.display()))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        // A tag of a tag.
+        run(dir, &["tag", "-a", "-m", "t", "t3", "t1"]);
+        tags.push("t3".to_owned());
+
+        let mut commits = vec![String::new(); count];
+        for line in std::fs::read_to_string(marks).unwrap().lines() {
+            let (mark, id) = line.split_once(' ').unwrap();
+            let mark: usize = mark.trim_start_matches(':').parse().unwrap();
+            commits[mark - 1] = id.to_owned();
+        }
+        (commits, tags)
+    }
+
+    fn check(dir: &Path, include: &[&str], exclude: &[&str], limits: &Limits) {
+        let (gitoxide, _) = Gitoxide::open(dir).unwrap();
+        let shell = Shell::open(dir).0;
+        // gix itself, since the backend would hide a failure behind
+        // `git`'s answer.
+        let repo = gitoxide.repo.to_thread_local();
+        let gix = super::objects(&repo, include, exclude, limits).unwrap();
+        let git = shell.rev_list_objects(include, exclude, limits).unwrap();
+        assert_eq!(gix, git, "{include:?} ^{exclude:?} {limits:?}");
+    }
+
+    #[test]
+    fn hands_git_what_it_reads_differently() {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        crate::tests::commit_helper::commit_file(&tmp, "a.txt", b"a");
+        crate::tests::commit_helper::commit_file(&tmp, "a.txt", b"b");
+        let (gitoxide, _) = Gitoxide::open(dir).unwrap();
+        let repo = gitoxide.repo.to_thread_local();
+        // The backend asks Git on any failure.
+        let unsupported = |include: &[&str], exclude: &[&str], limits: &Limits| {
+            super::objects(&repo, include, exclude, limits).is_err()
+        };
+        assert!(unsupported(&["nothing"], &[], &Limits::default()));
+        assert!(unsupported(&["HEAD~1...HEAD"], &[], &Limits::default()));
+        assert!(unsupported(&["--all"], &[], &Limits::default()));
+        assert!(unsupported(&["HEAD"], &["HEAD~1"], &Limits::no_walk()));
+        assert!(unsupported(&["HEAD"], &[], &Limits::not_remote("*")));
+        // A tree isn't a commit.
+        assert!(unsupported(&["HEAD^{tree}"], &[], &Limits::default()));
+        run(dir, &["replace", "HEAD~1", "HEAD"]);
+        assert!(unsupported(&["HEAD"], &[], &Limits::default()));
+    }
+
+    #[test]
+    fn lists_random_histories_as_git_does() {
+        for seed in 1..=12u64 {
+            let tmp = init_repo();
+            let dir = tmp.path();
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let (commits, tags) = random_history(dir, &mut rng, 40);
+            let mut names: Vec<&str> = commits.iter().map(String::as_str).collect();
+            names.extend(tags.iter().map(String::as_str));
+            names.extend(["main", "side", "b1", "origin/old"]);
+            for _ in 0..25 {
+                let include: Vec<&str> = (0..1 + rng.below(3))
+                    .map(|_| names[rng.below(names.len())])
+                    .collect();
+                let exclude: Vec<&str> = (0..rng.below(3))
+                    .map(|_| names[rng.below(names.len())])
+                    .collect();
+                let limits = match rng.below(4) {
+                    0 => Limits::all(),
+                    1 => Limits::not_remote("origin"),
+                    _ => Limits::default(),
+                };
+                check(dir, &include, &exclude, &limits);
+            }
+            let range = format!("{}..{}", commits[5], commits[30]);
+            check(dir, &[&range], &[], &Limits::default());
+            check(dir, &["t3", "main"], &[], &Limits::no_walk());
+            check(dir, &[], &[], &Limits::all());
+        }
+    }
+}
