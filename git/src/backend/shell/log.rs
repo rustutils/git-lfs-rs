@@ -65,6 +65,27 @@ pub(super) fn scan_log(
     })
 }
 
+/// The pointer that [`LogScanner`] reads from a file in a diff whose
+/// `diff --git ` line is followed by `header`, with `lines` the lines on
+/// `side` of it, as `git log -p` prints them without their markers.
+#[cfg(feature = "gitoxide")]
+pub(in crate::backend) fn pointer_in_diff(
+    header: &str,
+    side: DiffSide,
+    lines: &[&str],
+) -> Option<PointerEntry> {
+    let marker = match side {
+        DiffSide::Added => '+',
+        DiffSide::Removed => '-',
+    };
+    let mut parser = LogScanner::new(side);
+    parser.feed(&format!("diff --git {header}"));
+    for line in lines {
+        parser.feed(&format!("{marker}{line}"));
+    }
+    parser.flush()
+}
+
 /// Parser for `git log -p --format=lfs-commit-sha: %H %P` output, fed one
 /// line at a time.
 ///

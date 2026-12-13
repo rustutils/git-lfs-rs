@@ -21,7 +21,7 @@ mod cat_file;
 mod diff_index;
 mod fast;
 mod index;
-mod log;
+pub(super) mod log;
 mod remote;
 
 /// Runs `git -C <dir>` for each operation.

@@ -16,10 +16,12 @@ use gix::error::{Class, ResultExt as _};
 mod config;
 mod diff_index;
 mod index;
+mod log_scan;
 mod nogit;
 mod objects;
 mod refs;
 mod rev_list;
+mod tree_diff;
 
 use super::{Backend, DiffSide, HeaderReader, LogPointers, ObjectReader, Shell};
 use crate::config::{ConfigList, ConfigScope};
@@ -620,8 +622,15 @@ impl Backend for Gitoxide {
         first_parent: bool,
         side: DiffSide,
     ) -> Result<LogPointers, BackendError> {
-        self.git("walking history")?
-            .log_pointers(revs, since, first_parent, side)
+        let repo = self.repo.to_thread_local();
+        let entries =
+            log_scan::pointers(&repo, revs, since, first_parent, side).map(|entries| LogPointers {
+                entries,
+                failure: None,
+            });
+        self.or_git("log -p", entries, || {
+            self.shell.log_pointers(revs, since, first_parent, side)
+        })
     }
 
     fn git_version(&self) -> Option<String> {

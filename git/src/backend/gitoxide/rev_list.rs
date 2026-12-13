@@ -17,6 +17,7 @@ use std::ffi::OsString;
 use gix::ObjectId;
 use gix::bstr::{BString, ByteSlice};
 
+use super::tree_diff::TreeDiff;
 use super::{OrGix, refs, unsupported};
 use crate::rev_list::{Limits, RevListEntry};
 use crate::{GixError, Unsupported};
@@ -33,14 +34,14 @@ const ADDED: u8 = 4;
 const SLOP: u32 = 5;
 
 /// What the walk needs of a commit.
-struct Commit {
-    date: i64,
-    parents: Vec<ObjectId>,
-    tree: ObjectId,
+pub(super) struct Commit {
+    pub(super) date: i64,
+    pub(super) parents: Vec<ObjectId>,
+    pub(super) tree: ObjectId,
 }
 
 /// A revision to start from, or to exclude.
-struct Tip {
+pub(super) struct Tip {
     id: ObjectId,
     exclude: bool,
 }
@@ -96,43 +97,20 @@ pub(super) fn commits(
 /// --name-only <include> ^<exclude> <limits>` lists them.
 ///
 /// A merge changes nothing, since `git log` shows no diff for one, and a
-/// renamed file is only at its new path. Unsupported as for [`objects`],
-/// and with config that changes what `git log` lists: copies in
-/// `diff.renames`, `diff.relative` and `diff.ignoreSubmodules`.
+/// renamed file is only at its new path. Unsupported as for [`objects`]
+/// and [`TreeDiff::new`].
 pub(super) fn changed_paths(
     repo: &gix::Repository,
     include: &[&str],
     exclude: &[&str],
     limits: &Limits,
 ) -> Result<Vec<String>, GixError> {
-    let config = repo.config_snapshot();
-    let renames = match config.string("diff.renames") {
-        None => true,
-        Some(value)
-            if [&b"copy"[..], b"copies"].contains(&value.to_ascii_lowercase().as_slice()) =>
-        {
-            return unsupported(Unsupported::Config);
-        }
-        Some(_) => match config.boolean("diff.renames") {
-            Some(renames) => renames,
-            None => return unsupported(Unsupported::Config),
-        },
-    };
-    if config.boolean("diff.relative") == Some(true)
-        || config.string("diff.ignoreSubmodules").is_some()
-    {
-        return unsupported(Unsupported::Config);
-    }
-    let show_root = config.boolean("log.showRoot").unwrap_or(true);
-    let rewrites = renames.then(|| gix::diff::Rewrites {
-        copies: None,
-        percentage: Some(0.5),
-        limit: super::diff_index::rename_limit(repo),
-        // Git pairs empty files too.
-        track_empty: true,
-    });
-    let mut options = gix::diff::Options::default();
-    options.track_path().track_rewrites(rewrites);
+    let show_root = repo
+        .config_snapshot()
+        .boolean("log.showRoot")
+        .unwrap_or(true);
+    let index = repo.index_or_empty().or_gix()?;
+    let mut diff = TreeDiff::new(repo, &index)?;
 
     // In Git's order: the revisions, then the options.
     let tips = tips(repo, include, exclude, limits, false)?;
@@ -149,14 +127,9 @@ pub(super) fn changed_paths(
             }
             _ => continue,
         };
-        let old = repo.find_tree(old).or_gix()?;
-        let new = repo.find_tree(new).or_gix()?;
-        for change in repo.diff_tree_to_tree(&old, &new, options).or_gix()? {
-            if change.entry_mode().is_tree() {
-                continue;
-            }
+        for pair in diff.diff(old, new)? {
             // As the git backend reads `git log`.
-            let path = String::from_utf8_lossy(change.location()).trim().to_owned();
+            let path = String::from_utf8_lossy(pair.path()).trim().to_owned();
             if !path.is_empty() {
                 paths.insert(path);
             }
@@ -170,7 +143,7 @@ pub(super) fn changed_paths(
 ///
 /// Unsupported where the walk would differ from Git's, as [`objects`]
 /// says.
-fn tips(
+pub(super) fn tips(
     repo: &gix::Repository,
     include: &[&str],
     exclude: &[&str],
@@ -290,26 +263,38 @@ fn tip(repo: &gix::Repository, rev: &str, exclude: bool) -> Result<Tip, GixError
 }
 
 /// The state of a walk: Git's object flags, and what it has read.
-struct Walk<'r> {
+pub(super) struct Walk<'r> {
     repo: &'r gix::Repository,
     flags: HashMap<ObjectId, u8>,
     /// The commits read so far. Git only knows a commit's parents once
     /// it has read it, which decides how far an exclusion spreads.
-    commits: HashMap<ObjectId, Commit>,
+    pub(super) commits: HashMap<ObjectId, Commit>,
     /// Tags, then root trees, to list after the commits, with names.
     pending: Vec<(ObjectId, BString)>,
     out: Vec<RevListEntry>,
+    /// Follow only the first parent of a commit, as `--first-parent`.
+    pub(super) first_parent: bool,
+    /// Leave out commits older than this, as `--since`, in seconds since
+    /// the Unix epoch.
+    pub(super) since: Option<i64>,
 }
 
 impl<'r> Walk<'r> {
-    fn new(repo: &'r gix::Repository) -> Self {
+    pub(super) fn new(repo: &'r gix::Repository) -> Self {
         Walk {
             repo,
             flags: HashMap::new(),
             commits: HashMap::new(),
             pending: Vec::new(),
             out: Vec::new(),
+            first_parent: false,
+            since: None,
         }
+    }
+
+    /// Whether `id` is older than [`since`](Self::since).
+    fn too_old(&self, id: ObjectId) -> bool {
+        self.since.is_some_and(|since| self.date(id) < since)
     }
 
     fn has(&self, id: ObjectId, flag: u8) -> bool {
@@ -321,7 +306,7 @@ impl<'r> Walk<'r> {
     }
 
     /// Read the commit `id`, if it hasn't been.
-    fn parse(&mut self, id: ObjectId) -> Result<&Commit, GixError> {
+    pub(super) fn parse(&mut self, id: ObjectId) -> Result<&Commit, GixError> {
         if !self.commits.contains_key(&id) {
             let commit = self.repo.find_commit(id).or_gix()?;
             let parsed = Commit {
@@ -396,6 +381,9 @@ impl<'r> Walk<'r> {
                 self.set(parent, SEEN);
                 self.insert_by_date(list, parent);
             }
+            if self.first_parent && !excluded {
+                break;
+            }
         }
         Ok(())
     }
@@ -412,6 +400,9 @@ impl<'r> Walk<'r> {
         let mut date = i64::MAX;
         let mut slop = SLOP;
         while let Some(commit) = list.pop_front() {
+            if self.too_old(commit) {
+                self.set(commit, UNINTERESTING);
+            }
             self.process_parents(commit, &mut list)?;
             if self.has(commit, UNINTERESTING) {
                 self.mark_parents_uninteresting(commit);
@@ -504,7 +495,7 @@ impl<'r> Walk<'r> {
     /// The commits to list, in Git's order. With `edges`, the objects in
     /// the trees of excluded parents are excluded too, as Git does where
     /// it lists objects.
-    fn list_commits(
+    pub(super) fn list_commits(
         &mut self,
         tips: &[Tip],
         no_walk: bool,
@@ -580,6 +571,10 @@ impl<'r> Walk<'r> {
             listed.extend(found);
         } else {
             while let Some(commit) = list.pop_front() {
+                // Git doesn't look past it.
+                if self.too_old(commit) {
+                    continue;
+                }
                 self.process_parents(commit, &mut list)?;
                 listed.push(commit);
             }
@@ -622,7 +617,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::super::Gitoxide;
-    use crate::backend::{Backend, Shell};
+    use crate::backend::{Backend, DiffSide, Shell};
     use crate::rev_list::Limits;
     use crate::tests::commit_helper::{init_repo, run};
 
@@ -661,7 +656,22 @@ mod tests {
             tree.retain(|p| !path.starts_with(&format!("{p}/")));
             tree.insert(path.to_owned());
         }
-        let paths = ["a", "d/b", "d/e/c", "f", "g/h", "g/i/j", "g"];
+        let paths = [
+            "a", "d/b", "d/e/c", "f", "g/h", "g/i/j", "g", "s p/a b", "ü", "x/b", "x/a", "g/f",
+        ];
+        // fast-import reads a path with a space in quotes.
+        let q = |path: &str| {
+            if path.contains(' ') {
+                format!("\"{path}\"")
+            } else {
+                path.to_owned()
+            }
+        };
+        let pointer = |n: u32, ext: &str| {
+            format!(
+                "version https://git-lfs.github.com/spec/v1\n{ext}oid sha256:{n:064x}\nsize {n}\n"
+            )
+        };
         // Short and empty content, and longer content that differs in
         // a line, which Git finds renames of by how similar it is.
         let long: String = (0..12).map(|n| format!("line {n}\n")).collect();
@@ -673,6 +683,26 @@ mod tests {
             long.replace("line 3", "changed"),
             long.replace("line 3", "changed").replace("line 9", "other"),
             (0..12).map(|n| format!("else {n}\n")).collect(),
+            // The same with CRLF, which Git counts as LF in text, and
+            // lines longer than the 64 bytes Git hashes at most.
+            long.replace("line 3", "changed").replace('\n', "\r\n"),
+            (0..6).map(|n| format!("{}{n}\n", "x".repeat(70))).collect(),
+            (0..6)
+                .map(|n| format!("{}{n}\n", "x".repeat(70)))
+                .collect::<String>()
+                .replace("x0", "y0"),
+            // Pointers, one with an extension, one with CRLF, one that
+            // isn't valid, and a binary file.
+            pointer(1, ""),
+            pointer(2, ""),
+            pointer(3, ""),
+            pointer(4, &format!("ext-0-foo sha256:{:064x}\n", 9)),
+            pointer(5, "").replace('\n', "\r\n"),
+            pointer(6, "").replace("version https://git-lfs.github.com/spec/v1\n", ""),
+            // A line with `oid sha256:` twice, which `-G` counts as a change
+            // from once.
+            pointer(1, &format!("oid sha256:{:064x}\n", 1)),
+            "bin\0ary oid sha256:".to_owned(),
         ];
         let mut stream = String::new();
         let mut date = 1_600_000_000;
@@ -710,25 +740,30 @@ mod tests {
                     (!existing.is_empty()).then(|| existing[rng.below(existing.len())].clone());
                 match (rng.below(20), from) {
                     (0..=2, _) => {
-                        writeln!(stream, "D {path}").unwrap();
+                        writeln!(stream, "D {}", q(path)).unwrap();
                         remove(&mut tree, path);
                     }
                     (3..=5, Some(from)) if !path.starts_with(&from) && !from.starts_with(path) => {
-                        writeln!(stream, "R {from} {path}").unwrap();
+                        writeln!(stream, "R {} {}", q(&from), q(path)).unwrap();
                         remove(&mut tree, &from);
                         add(&mut tree, path);
                     }
                     (6, Some(from)) if !path.starts_with(&from) && !from.starts_with(path) => {
-                        writeln!(stream, "C {from} {path}").unwrap();
+                        writeln!(stream, "C {} {}", q(&from), q(path)).unwrap();
                         add(&mut tree, path);
                     }
                     _ => {
                         add(&mut tree, path);
                         let content = &contents[rng.below(contents.len())];
-                        let mode = if rng.chance(10) { "100755" } else { "100644" };
+                        let mode = match rng.below(20) {
+                            0 | 1 => "100755",
+                            2 if !content.contains('\0') => "120000",
+                            _ => "100644",
+                        };
                         writeln!(
                             stream,
-                            "M {mode} inline {path}\ndata {}\n{content}",
+                            "M {mode} inline {}\ndata {}\n{content}",
+                            q(path),
                             content.len()
                         )
                         .unwrap();
@@ -947,6 +982,85 @@ mod tests {
                     super::super::refs::remote_branches_containing(&repo, commit).unwrap(),
                     shell.remote_branches_containing(commit).unwrap(),
                     "branches containing {commit}"
+                );
+            }
+            // Attributes from the working tree, as Git reads them.
+            std::fs::write(dir.join(".gitattributes"), "g/** -diff\n").unwrap();
+            if seed % 3 == 0 {
+                run(dir, &["config", "log.showRoot", "false"]);
+            }
+            // Renames between any two commits, as Git finds them.
+            {
+                let (gitoxide, _) = Gitoxide::open(dir).unwrap();
+                let repo = gitoxide.repo.to_thread_local();
+                let index = repo.index_or_empty().unwrap();
+                let mut diff = super::TreeDiff::new(&repo, &index).unwrap();
+                for _ in 0..30 {
+                    let [old, new] = [(); 2].map(|_| &commits[rng.below(commits.len())]);
+                    let tree = |c: &str| {
+                        let id = gix::ObjectId::from_hex(c.as_bytes()).unwrap();
+                        repo.find_commit(id).unwrap().tree_id().unwrap().detach()
+                    };
+                    let ours: Vec<_> = diff
+                        .diff(tree(old), tree(new))
+                        .unwrap()
+                        .iter()
+                        .map(|pair| {
+                            [&pair.old, &pair.new]
+                                .map(|side| side.as_ref().map(|side| side.path.to_string()))
+                        })
+                        .collect();
+                    let out = Command::new("git")
+                        .arg("-C")
+                        .arg(dir)
+                        .args(["diff-tree", "-r", "-M", "-z", old, new])
+                        .output()
+                        .unwrap();
+                    let out = String::from_utf8(out.stdout).unwrap();
+                    let mut fields = out.split('\0').filter(|f| !f.is_empty());
+                    let mut git = Vec::new();
+                    while let Some(meta) = fields.next() {
+                        let status = meta.rsplit(' ').next().unwrap();
+                        let path = fields.next().unwrap().to_owned();
+                        git.push(match &status[..1] {
+                            "A" => [None, Some(path)],
+                            "D" => [Some(path), None],
+                            "R" => [Some(path), Some(fields.next().unwrap().to_owned())],
+                            _ => [Some(path.clone()), Some(path)],
+                        });
+                    }
+                    assert_eq!(ours, git, "diff {old} {new}");
+                }
+            }
+            for _ in 0..12 {
+                let commit = &commits[1 + rng.below(commits.len() - 1)];
+                let revs = match rng.below(3) {
+                    0 => vec![format!("{commit}^..{commit}")],
+                    1 => vec![names[rng.below(names.len())].to_owned()],
+                    _ => vec![commit.clone(), names[rng.below(names.len())].to_owned()],
+                };
+                let since = rng
+                    .chance(40)
+                    .then(|| 1_600_000_000 + 100 * rng.below(45) as i64);
+                let first_parent = rng.chance(50);
+                let side = if rng.chance(50) {
+                    DiffSide::Added
+                } else {
+                    DiffSide::Removed
+                };
+                let (gitoxide, _) = Gitoxide::open(dir).unwrap();
+                let shell = Shell::open(dir).0;
+                let repo = gitoxide.repo.to_thread_local();
+                let gix = super::super::log_scan::pointers(&repo, &revs, since, first_parent, side)
+                    .unwrap();
+                let git = shell
+                    .log_pointers(&revs, since, first_parent, side)
+                    .unwrap();
+                assert!(git.failure.is_none(), "{revs:?}");
+                assert_eq!(
+                    format!("{gix:?}"),
+                    format!("{:?}", git.entries),
+                    "log {revs:?} since {since:?} first parent {first_parent} {side:?}"
                 );
             }
             let range = format!("{}..{}", commits[5], commits[30]);
