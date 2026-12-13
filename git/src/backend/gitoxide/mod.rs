@@ -495,7 +495,10 @@ impl Backend for Gitoxide {
     }
 
     fn write_object(&self, kind: &str, content: &[u8]) -> Result<String, BackendError> {
-        self.git("writing objects")?.write_object(kind, content)
+        let id = objects::write(&self.repo.to_thread_local(), kind, content);
+        self.or_git("hash-object -w", id, || {
+            self.shell.write_object(kind, content)
+        })
     }
 
     fn uses_sha256(&self) -> Result<bool, BackendError> {
@@ -798,12 +801,16 @@ mod tests {
             matches!(
                 e,
                 BackendError::Gix(GixError::Unsupported {
-                    what: Unsupported::Operation("writing objects"),
+                    what: Unsupported::Operation("writing config"),
                     ..
                 })
             )
         };
-        assert!(refused(gitoxide.write_object("blob", b"x").unwrap_err()));
+        assert!(refused(
+            gitoxide
+                .config_set(&ConfigScope::Local, "a.b", "c")
+                .unwrap_err()
+        ));
         // Where gix fails, its own error, not `git`'s answer.
         assert!(matches!(
             gitoxide.resolve(OsStr::new("HEAD@{1}")),

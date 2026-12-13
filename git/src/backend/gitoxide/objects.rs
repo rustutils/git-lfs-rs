@@ -16,6 +16,37 @@ use crate::object::TreeEntry;
 use crate::scanner::TreeBlob;
 use crate::{BackendError, GixError, Unsupported};
 
+/// Write `content` as an object of type `kind`, as `git hash-object -t
+/// <kind> -w --stdin` does, and return its ID.
+///
+/// Git checks the content of a tree, commit or tag, so unsupported for
+/// one gix can't parse, where Git says why. Also unsupported with
+/// `core.sharedRepository`, whose file permissions gix doesn't set.
+pub(super) fn write(
+    repo: &gix::Repository,
+    kind: &str,
+    content: &[u8],
+) -> Result<String, GixError> {
+    let Ok(kind) = gix::object::Kind::from_bytes(kind.as_bytes()) else {
+        return unsupported(Unsupported::Operation("unknown object types"));
+    };
+    if repo
+        .config_snapshot()
+        .string("core.sharedRepository")
+        .is_some()
+    {
+        return unsupported(Unsupported::Config);
+    }
+    if kind != gix::object::Kind::Blob
+        && gix::objs::ObjectRef::from_bytes(content, kind, repo.object_hash()).is_err()
+    {
+        return unsupported(Unsupported::Operation("objects gix can't parse"));
+    }
+    // As written, where `write_object` would write what gix parsed.
+    let id = gix::objs::Write::write_buf(&repo.objects, kind, content).or_gix()?;
+    Ok(id.to_hex().to_string())
+}
+
 /// The full ID in `id`, which Git might read otherwise if it isn't one.
 fn full_id(repo: &gix::Repository, id: &str) -> Result<ObjectId, GixError> {
     if id.len() != repo.object_hash().len_in_hex() {
@@ -291,6 +322,57 @@ mod tests {
     use super::super::Gitoxide;
     use crate::backend::{Backend, Shell};
     use crate::tests::commit_helper::{commit_file, init_repo, run};
+
+    #[test]
+    fn writes_objects_as_git_does() {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        commit_file(&tmp, "a.txt", b"a");
+        let (gitoxide, _) = Gitoxide::open(dir).unwrap();
+        let shell = Shell::open(dir).0;
+        let repo = gitoxide.repo.to_thread_local();
+        let head = shell.resolve("HEAD".as_ref()).unwrap().unwrap();
+        let tree = shell.resolve("HEAD^{tree}".as_ref()).unwrap().unwrap();
+        let commit = read(&shell, "commit", &head).unwrap();
+        let tag = format!(
+            "object {head}\ntype commit\ntag v1\ntagger A U Thor <a@example.com> 1 +0000\n\nmessage\n"
+        );
+        for (kind, content) in [
+            ("blob", b"new blob\n".to_vec()),
+            ("blob", b"a".to_vec()),
+            ("tree", read(&shell, "tree", &tree).unwrap()),
+            ("commit", commit.clone()),
+            ("commit", [&commit[..], b"more\n"].concat()),
+            ("tag", tag.clone().into_bytes()),
+        ] {
+            // gix itself, since the backend would hide a failure behind
+            // `git`'s answer.
+            let id = super::write(&repo, kind, &content).unwrap();
+            assert_eq!(read(&shell, kind, &id).unwrap(), content, "{kind} {id}");
+            assert_eq!(
+                id,
+                shell.write_object(kind, &content).unwrap(),
+                "{kind} {id}"
+            );
+        }
+
+        // Git refuses these, and says why.
+        for (kind, content) in [
+            ("tag", tag.replace("type commit", "type nothing")),
+            ("tag", tag.replace(&format!("object {head}\n"), "")),
+            ("commit", "not a commit\n".to_owned()),
+            ("tree", "not a tree".to_owned()),
+        ] {
+            assert!(shell.write_object(kind, content.as_bytes()).is_err());
+            assert!(
+                matches!(
+                    super::write(&repo, kind, content.as_bytes()),
+                    Err(crate::GixError::Unsupported { .. })
+                ),
+                "{kind}: {content}"
+            );
+        }
+    }
 
     /// The object's content as `read_object` gives it, or why it failed.
     fn read(backend: &dyn Backend, kind: &str, id: &str) -> Result<Vec<u8>, String> {
