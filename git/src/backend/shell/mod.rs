@@ -308,7 +308,12 @@ impl Backend for Shell {
             .arg("--");
         let out = output(&mut command)?;
         let line = out.stdout.split(|&b| b == b'\n').next().unwrap_or_default();
-        Ok(line.to_vec())
+        // Git echoes the `--` when it prints no name.
+        Ok(if line == b"--" {
+            Vec::new()
+        } else {
+            line.to_vec()
+        })
     }
 
     fn ref_exists(&self, name: &OsStr) -> Result<bool, BackendError> {

@@ -46,6 +46,147 @@ pub(super) fn resolve(repo: &gix::Repository, rev: &OsStr) -> Result<Option<Stri
     }
 }
 
+/// The full names Git tries for a short name, in its order: each is the
+/// name between a prefix and a suffix.
+const RULES: [(&str, &str); 6] = [
+    ("", ""),
+    ("refs/", ""),
+    ("refs/tags/", ""),
+    ("refs/heads/", ""),
+    ("refs/remotes/", ""),
+    ("refs/remotes/", "/HEAD"),
+];
+
+/// What a name means as a ref.
+enum Named {
+    /// The ref it means, after any symbolic refs.
+    Ref(String),
+    /// More than one ref, which Git names none of.
+    Ambiguous,
+    /// No ref.
+    None,
+}
+
+/// What `name` means as a ref, as `git rev-parse --symbolic-full-name`
+/// reads it.
+///
+/// Unsupported for names Git reads with more than these rules, such as
+/// `@{u}`, for a file in the Git directory that Git may take for a ref,
+/// and where Git takes the first ref without checking for others.
+fn named(repo: &gix::Repository, name: &str) -> Result<Named, GixError> {
+    if name.contains('@') || name.contains("..") || name.starts_with(['-', '^']) {
+        return unsupported(Unsupported::Operation("this revision syntax"));
+    }
+    if repo.config_snapshot().boolean("core.warnAmbiguousRefs") == Some(false) {
+        return unsupported(Unsupported::Config);
+    }
+    let mut found = Vec::new();
+    for (prefix, suffix) in RULES {
+        if let Some(target) = resolve_ref(repo, &format!("{prefix}{name}{suffix}"))? {
+            found.push(target);
+        }
+    }
+    Ok(match found.len() {
+        0 => Named::None,
+        1 => Named::Ref(found.remove(0)),
+        _ => Named::Ambiguous,
+    })
+}
+
+/// The ref that the ref with the full name `name` ends at, after any
+/// symbolic refs, or `None` if there's no such ref or it ends nowhere.
+fn resolve_ref(repo: &gix::Repository, name: &str) -> Result<Option<String>, GixError> {
+    let mut name = name.to_owned();
+    // Git's limit.
+    for _ in 0..=5 {
+        if !name.starts_with("refs/") && name != "HEAD" {
+            // Git reads any file in the Git directory as a ref.
+            let file = |dir: &std::path::Path| dir.join(&name).is_file();
+            if file(repo.git_dir()) || file(repo.common_dir()) {
+                return unsupported(Unsupported::Operation("refs outside refs/"));
+            }
+            return Ok(None);
+        }
+        let Ok(partial) = <&gix::refs::PartialNameRef>::try_from(name.as_str()) else {
+            return Ok(None);
+        };
+        // gix tries other names where this one doesn't exist.
+        let Some(reference) = repo
+            .try_find_reference(partial)
+            .or_gix()?
+            .filter(|r| r.name().as_bstr() == name.as_str())
+        else {
+            return Ok(None);
+        };
+        match reference.target() {
+            gix::refs::TargetRef::Object(_) => return Ok(Some(name)),
+            gix::refs::TargetRef::Symbolic(target) => match target.as_bstr().to_str() {
+                Ok(target) => name = target.to_owned(),
+                Err(_) => {
+                    return unsupported(Unsupported::Operation("ref names that aren't UTF-8"));
+                }
+            },
+        }
+    }
+    unsupported(Unsupported::Operation("symbolic refs this deep"))
+}
+
+/// The shortest name for the ref `full` that no other ref could mean, as
+/// `git rev-parse --abbrev-ref` gives it, or `full` if there's none.
+fn shorten(repo: &gix::Repository, full: &str) -> Result<String, GixError> {
+    for (i, (prefix, suffix)) in RULES.iter().enumerate().skip(1).rev() {
+        let Some(short) = full
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .filter(|short| !short.is_empty())
+        else {
+            continue;
+        };
+        let mut clashes = false;
+        for (j, (prefix, suffix)) in RULES.iter().enumerate() {
+            if j != i && resolve_ref(repo, &format!("{prefix}{short}{suffix}"))?.is_some() {
+                clashes = true;
+                break;
+            }
+        }
+        if !clashes {
+            return Ok(short.to_owned());
+        }
+    }
+    Ok(full.to_owned())
+}
+
+/// The full name of the ref `rev` means, or its short name with `short`,
+/// as `git rev-parse --symbolic-full-name` or `--abbrev-ref` gives it.
+///
+/// Empty for a revision that isn't a ref, or means several. `None` if
+/// `rev` names nothing.
+pub(super) fn ref_name(
+    repo: &gix::Repository,
+    rev: &str,
+    short: bool,
+) -> Result<Option<String>, GixError> {
+    match named(repo, rev)? {
+        Named::Ref(full) if short => Ok(Some(shorten(repo, &full)?)),
+        Named::Ref(full) => Ok(Some(full)),
+        Named::Ambiguous => Ok(Some(String::new())),
+        Named::None => Ok(resolve(repo, OsStr::new(rev))?.map(|_| String::new())),
+    }
+}
+
+/// The full name of the ref `name` means, as `git rev-parse
+/// --symbolic-full-name <name> --` prints it. Empty when `name` isn't a
+/// ref, or means several.
+pub(super) fn full_name(repo: &gix::Repository, name: &OsStr) -> Result<Vec<u8>, GixError> {
+    let Some(name) = name.to_str() else {
+        return unsupported(Unsupported::Operation("ref names that aren't UTF-8"));
+    };
+    Ok(match named(repo, name)? {
+        Named::Ref(full) => full.into_bytes(),
+        Named::Ambiguous | Named::None => Vec::new(),
+    })
+}
+
 /// Whether the ref with the full name `name` exists.
 pub(super) fn exists(repo: &gix::Repository, name: &OsStr) -> Result<bool, GixError> {
     let Some(name) = name.to_str().filter(|name| name.starts_with("refs/")) else {
@@ -286,6 +427,92 @@ mod tests {
         check("with packed refs");
 
         run(dir, &["checkout", "-q", "--detach", "HEAD~1"]);
+        check("detached");
+    }
+
+    #[test]
+    fn names_refs_as_git_does() {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        let check = |when: &str| {
+            let (gitoxide, _) = Gitoxide::open(dir).unwrap();
+            let shell = Shell::open(dir).0;
+            // gix itself, since the backend would hide a failure behind
+            // `git`'s answer. An unknown name is left to Git.
+            let repo = gitoxide.repo.to_thread_local();
+            for name in [
+                "HEAD",
+                "main",
+                "v1",
+                "tags/v1",
+                "remotes/origin",
+                "origin",
+                "origin/main",
+                "refs/remotes/origin/HEAD",
+                "refs/heads/main",
+                "heads/main",
+                "a/b",
+                "both",
+                "tags/x",
+                "dangle",
+                "HEAD~0",
+                "HEAD^{tree}",
+                "nothing",
+            ] {
+                assert_eq!(
+                    super::full_name(&repo, OsStr::new(name)).unwrap(),
+                    shell.full_ref_name(OsStr::new(name)).unwrap(),
+                    "full name of {name} {when}"
+                );
+                if ["dangle", "nothing", "remotes/origin"].contains(&name) {
+                    continue;
+                }
+                for short in [false, true] {
+                    assert_eq!(
+                        super::ref_name(&repo, name, short).unwrap(),
+                        shell.ref_name(name, short).unwrap(),
+                        "name of {name}, short {short}, {when}"
+                    );
+                }
+            }
+            for name in ["dangle", "nothing", "remotes/origin", "@{-1}", "FOO_HEAD"] {
+                assert_eq!(
+                    gitoxide.ref_name(name, false).unwrap(),
+                    shell.ref_name(name, false).unwrap(),
+                    "name of {name} {when}"
+                );
+            }
+        };
+        commit_file(&tmp, "a.txt", b"a");
+        run(dir, &["tag", "v1"]);
+        run(dir, &["tag", "both"]);
+        run(dir, &["branch", "both"]);
+        run(dir, &["update-ref", "refs/heads/a/b", "HEAD"]);
+        run(dir, &["update-ref", "refs/tags/x", "HEAD"]);
+        run(dir, &["update-ref", "refs/heads/tags/x", "HEAD"]);
+        run(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(
+            dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        run(
+            dir,
+            &["symbolic-ref", "refs/heads/dangle", "refs/heads/gone"],
+        );
+        std::fs::copy(dir.join(".git/HEAD"), dir.join(".git/FOO_HEAD")).unwrap();
+        check("with loose refs");
+
+        run(dir, &["tag", "main"]);
+        check("with a tag named as the branch");
+
+        run(dir, &["pack-refs", "--all"]);
+        check("with packed refs");
+
+        run(dir, &["checkout", "-q", "--detach"]);
         check("detached");
     }
 

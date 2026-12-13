@@ -410,11 +410,17 @@ impl Backend for Gitoxide {
     }
 
     fn ref_name(&self, rev: &str, short: bool) -> Result<Option<String>, BackendError> {
-        self.git("naming refs")?.ref_name(rev, short)
+        let name = refs::ref_name(&self.repo.to_thread_local(), rev, short);
+        self.or_git("rev-parse --symbolic-full-name", name, || {
+            self.shell.ref_name(rev, short)
+        })
     }
 
     fn full_ref_name(&self, name: &OsStr) -> Result<Vec<u8>, BackendError> {
-        self.git("naming refs")?.full_ref_name(name)
+        let full = refs::full_name(&self.repo.to_thread_local(), name);
+        self.or_git("rev-parse --symbolic-full-name", full, || {
+            self.shell.full_ref_name(name)
+        })
     }
 
     fn ref_exists(&self, name: &OsStr) -> Result<bool, BackendError> {
@@ -672,8 +678,19 @@ impl Backend for Gitoxide {
     }
 
     fn has_staged_changes(&self, paths: &[OsString]) -> Result<bool, BackendError> {
-        self.git("checking for staged changes")?
-            .has_staged_changes(paths)
+        let staged = match self.inside_work_tree() {
+            Some(true) => {
+                let prefix = self.prefix().unwrap_or_default();
+                index::has_staged_changes(&self.repo.to_thread_local(), &prefix, paths)
+            }
+            // Git says why it needs one.
+            _ => unsupported(Unsupported::Operation(
+                "a repository without a working tree",
+            )),
+        };
+        self.or_git("diff --cached --quiet", staged, || {
+            self.shell.has_staged_changes(paths)
+        })
     }
 
     fn commit_only(&self, message: &OsStr, paths: &[OsString]) -> Result<(), BackendError> {
