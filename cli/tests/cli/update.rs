@@ -262,6 +262,35 @@ fn update_lfs_url_access() {
     }
 }
 
+/// Only `lfs.<url>.access` keys in Git's config are rewritten, whatever
+/// the case of their first and last parts, with the URL as written.
+#[test]
+fn update_lfs_url_access_by_key() {
+    let t = Test::new();
+    let repo = t.init("update-access-keys");
+    repo.git(["config", "LFS.https://Example.com.ACCESS", "private"])
+        .ok();
+    repo.git(["config", "lfs.access", "private"]).ok();
+    std::fs::write(
+        repo.path().join(".lfsconfig"),
+        "[lfs \"https://lfsconfig.example.com\"]\n\taccess = private\n",
+    )
+    .unwrap();
+
+    let run = repo.lfs(["update"]).ok();
+
+    assert_eq!(
+        run.stdout(),
+        "Updated https://Example.com access from private to basic.\nUpdated Git hooks.\n"
+    );
+    for (key, value) in [
+        ("lfs.https://Example.com.access", "basic\n"),
+        ("lfs.access", "private\n"),
+    ] {
+        assert_eq!(repo.git(["config", key]).stdout(), value, "{key}");
+    }
+}
+
 #[test]
 fn update_outside_git_repository() {
     let t = Test::new();

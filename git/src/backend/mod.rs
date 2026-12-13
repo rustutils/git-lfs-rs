@@ -219,10 +219,6 @@ pub(crate) trait Backend: fmt::Debug + Send + Sync {
     /// Nothing to remove isn't an error.
     fn config_unset(&self, scope: &ConfigScope, key: &str) -> Result<(), BackendError>;
 
-    /// Each key in Git's config that matches the regular expression
-    /// `pattern`, with its value, in the order Git reads them.
-    fn config_matching(&self, pattern: &str) -> Result<Vec<(String, String)>, BackendError>;
-
     /// The ID of the object that `rev` names. `None` if it names none.
     fn resolve(&self, rev: &OsStr) -> Result<Option<String>, BackendError>;
 

@@ -148,10 +148,6 @@ impl Backend for NoGit {
         Err(unsupported())
     }
 
-    fn config_matching(&self, _pattern: &str) -> Result<Vec<(String, String)>, BackendError> {
-        Err(unsupported())
-    }
-
     fn resolve(&self, _rev: &OsStr) -> Result<Option<String>, BackendError> {
         Err(unsupported())
     }

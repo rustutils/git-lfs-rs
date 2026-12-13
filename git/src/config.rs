@@ -314,6 +314,12 @@ impl Config {
             .map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
+    /// Git's own entries as `(key, value)`, without `.lfsconfig`, in the
+    /// order `git config --list` prints them.
+    pub fn git_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.git.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
     /// Why `.lfsconfig` couldn't be read, such as a syntax error in it.
     ///
     /// Git's own config still applies then. Upstream reads no config at
@@ -430,14 +436,6 @@ pub(crate) fn parse_list_entries(bytes: &[u8]) -> ConfigList {
             None => (entry.to_owned(), String::new()),
         })
         .collect()
-}
-
-/// Each key that matches the regular expression `pattern`, with its
-/// value, in the order Git lists them. A key set twice is listed twice.
-///
-/// Empty if Git fails.
-pub fn get_regexp(repo: &Repo, pattern: &str) -> Vec<(String, String)> {
-    repo.backend().config_matching(pattern).unwrap_or_default()
 }
 
 #[cfg(test)]

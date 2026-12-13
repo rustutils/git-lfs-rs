@@ -720,13 +720,26 @@ fn gitoxide_only_runs_no_git() {
     let t = Test::new();
     let repo = t.init("backend-gitoxide-only");
     repo.git(["config", "lfs.gitBackend", "gitoxide-only"]).ok();
+    // gix writes config.
     repo.lfs_command()
         .args(["install", "--local"])
         .env("GIT_LFS_BACKEND", "gitoxide-only")
         .merged()
         .run()
+        .ok();
+    assert_eq!(
+        repo.git(["config", "--local", "filter.lfs.process"]).stdout(),
+        "git-lfs filter-process\n"
+    );
+    repo.write("a.txt", "a");
+    repo.commit_all("a");
+    repo.lfs_command()
+        .args(["migrate", "import", "--include=*.txt"])
+        .env("GIT_LFS_BACKEND", "gitoxide-only")
+        .merged()
+        .run()
         .fails()
-        .has("gitoxide doesn't support writing config")
+        .has("gitoxide doesn't support checking for changes")
         .has("hint: set lfs.gitBackend to gitoxide to run `git` where gitoxide can't");
 }
 

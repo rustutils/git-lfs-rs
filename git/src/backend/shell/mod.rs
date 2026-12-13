@@ -252,21 +252,6 @@ impl Backend for Shell {
         }
     }
 
-    fn config_matching(&self, pattern: &str) -> Result<Vec<(String, String)>, BackendError> {
-        // Git exits 1 when nothing matches.
-        let out = config_command(&self.cwd, &["-z", "--get-regexp", pattern])?;
-        Ok(out
-            .stdout
-            .split(|&b| b == 0)
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| {
-                let entry = String::from_utf8_lossy(entry);
-                let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
-                (key.to_owned(), value.to_owned())
-            })
-            .collect())
-    }
-
     fn resolve(&self, rev: &OsStr) -> Result<Option<String>, BackendError> {
         let mut command = self.git();
         command
@@ -1077,16 +1062,6 @@ fn config_get_in(cwd: &Path, file: &OsStr, key: &str) -> Result<Option<String>, 
         Some(1 | 2 | 128 | 129) => Ok(None),
         _ => Err(CommandError::from_output(&command, &out)),
     }
-}
-
-/// Run `git config <args>` in `cwd`, whatever its exit code.
-fn config_command<S: AsRef<OsStr>>(
-    cwd: &Path,
-    args: &[S],
-) -> Result<std::process::Output, CommandError> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(cwd).arg("config").args(args);
-    output(&mut command)
 }
 
 #[cfg(test)]

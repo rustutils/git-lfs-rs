@@ -88,10 +88,20 @@ pub fn migrate_access(repo: &git_lfs_git::Repo) {
     }
 }
 
-/// Every `lfs.<url>.access` key with its effective value, in config order.
+/// Every `lfs.<url>.access` key in Git's config with its effective value,
+/// in config order, as `git config --get-regexp '^lfs\..*\.access$'`
+/// lists them.
 fn access_settings(repo: &git_lfs_git::Repo) -> Vec<(String, String)> {
     let mut settings: Vec<(String, String)> = Vec::new();
-    for (key, value) in config::get_regexp(repo, r"^lfs\..*\.access$") {
+    for (key, value) in repo.config().git_entries() {
+        // The key's first and last parts are lowercase, and it has a URL
+        // between them, even an empty one.
+        let is_access =
+            key.len() >= "lfs..access".len() && key.starts_with("lfs.") && key.ends_with(".access");
+        if !is_access {
+            continue;
+        }
+        let (key, value) = (key.to_owned(), value.to_owned());
         // A later value overrides an earlier one.
         match settings.iter_mut().find(|(k, _)| *k == key) {
             Some(existing) => existing.1 = value,

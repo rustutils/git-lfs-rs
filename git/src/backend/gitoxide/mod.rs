@@ -14,6 +14,7 @@ use std::sync::Arc;
 use gix::error::{Class, ResultExt as _};
 
 mod config;
+mod config_write;
 mod diff_index;
 mod index;
 mod log_scan;
@@ -289,6 +290,57 @@ impl Gitoxide {
 }
 
 impl Gitoxide {
+    /// The config file `scope` names, as `git config` finds it to write.
+    ///
+    /// Unsupported where Git might pick another: where `GIT_CONFIG` is
+    /// set, which Git refuses with a scope, for the system file unless
+    /// `GIT_CONFIG_SYSTEM` names it, for the worktree's file, and where
+    /// the global file depends on a relative path or a missing `HOME`.
+    fn config_path(&self, scope: &ConfigScope) -> Result<PathBuf, GixError> {
+        if std::env::var_os("GIT_CONFIG").is_some() {
+            return unsupported(Unsupported::Variable("GIT_CONFIG"));
+        }
+        let absolute = |path: PathBuf| {
+            if path.is_absolute() {
+                Ok(path)
+            } else {
+                unsupported(Unsupported::Config)
+            }
+        };
+        let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+        match scope {
+            ConfigScope::Local => Ok(self.layout.common_dir.join("config")),
+            ConfigScope::File(path) => Ok(self.cwd.join(path)),
+            ConfigScope::System => match var("GIT_CONFIG_SYSTEM") {
+                Some(path) => absolute(path.into()),
+                None => unsupported(Unsupported::Variable("GIT_CONFIG_SYSTEM")),
+            },
+            ConfigScope::Worktree => unsupported(Unsupported::Operation("writing worktree config")),
+            ConfigScope::Global => {
+                if let Some(path) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+                    return absolute(path.into());
+                }
+                let Some(home) = var("HOME") else {
+                    return unsupported(Unsupported::Variable("HOME"));
+                };
+                let home = absolute(home.into())?;
+                let user = home.join(".gitconfig");
+                let xdg = match var("XDG_CONFIG_HOME") {
+                    Some(dir) => absolute(dir.into())?.join("git/config"),
+                    None => home.join(".config/git/config"),
+                };
+                // Git writes to `~/.gitconfig`, unless only the XDG file
+                // can be read.
+                let readable = |path: &Path| std::fs::File::open(path).is_ok();
+                Ok(if !readable(&user) && readable(&xdg) {
+                    xdg
+                } else {
+                    user
+                })
+            }
+        }
+    }
+
     /// gix's answer, or where gix failed, `git`'s, if this falls back.
     fn or_git<T>(
         &self,
@@ -395,16 +447,21 @@ impl Backend for Gitoxide {
     }
 
     fn config_set(&self, scope: &ConfigScope, key: &str, value: &str) -> Result<(), BackendError> {
-        self.git("writing config")?.config_set(scope, key, value)
+        let written = self
+            .config_path(scope)
+            .and_then(|path| config_write::set(&path, key, Some(value)));
+        self.or_git("config --replace-all", written, || {
+            self.shell.config_set(scope, key, value)
+        })
     }
 
     fn config_unset(&self, scope: &ConfigScope, key: &str) -> Result<(), BackendError> {
-        self.git("writing config")?.config_unset(scope, key)
-    }
-
-    fn config_matching(&self, pattern: &str) -> Result<Vec<(String, String)>, BackendError> {
-        self.git("listing config by pattern")?
-            .config_matching(pattern)
+        let written = self
+            .config_path(scope)
+            .and_then(|path| config_write::set(&path, key, None));
+        self.or_git("config --unset-all", written, || {
+            self.shell.config_unset(scope, key)
+        })
     }
 
     fn resolve(&self, rev: &OsStr) -> Result<Option<String>, BackendError> {
@@ -809,6 +866,33 @@ mod tests {
     }
 
     #[test]
+    fn writes_config_where_git_does() {
+        use crate::tests::commit_helper::init_repo;
+        let tmp = init_repo();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let (mut gitoxide, _) = Gitoxide::open(&sub).unwrap();
+        gitoxide.falls_back = false;
+        let shell = Shell::open(&sub).0;
+        let relative = ConfigScope::File("rel".into());
+        for (backend, value) in [(&gitoxide as &dyn Backend, "gix"), (&shell, "git")] {
+            backend.config_set(&relative, "a.b", value).unwrap();
+            backend
+                .config_set(&ConfigScope::Local, "a.b", value)
+                .unwrap();
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+            assert_eq!(read(&sub.join("rel")), format!("[a]\n\tb = {value}\n"));
+            assert!(read(&tmp.path().join(".git/config")).ends_with(&format!("\tb = {value}\n")));
+            backend.config_unset(&relative, "a.b").unwrap();
+            backend.config_unset(&ConfigScope::Local, "a.b").unwrap();
+            assert_eq!(read(&sub.join("rel")), "");
+            assert!(!read(&tmp.path().join(".git/config")).contains("[a]"));
+            // Nothing to remove isn't an error.
+            backend.config_unset(&ConfigScope::Local, "a.b").unwrap();
+        }
+    }
+
+    #[test]
     fn gitoxide_only_refuses_to_run_git() {
         use crate::tests::commit_helper::{commit_file, init_repo};
         let tmp = init_repo();
@@ -819,16 +903,24 @@ mod tests {
             matches!(
                 e,
                 BackendError::Gix(GixError::Unsupported {
-                    what: Unsupported::Operation("writing config"),
+                    what: Unsupported::Operation("reading one config file"),
                     ..
                 })
             )
         };
         assert!(refused(
             gitoxide
-                .config_set(&ConfigScope::Local, "a.b", "c")
+                .config_get(&ConfigScope::Global, "a.b")
                 .unwrap_err()
         ));
+        // gix writes config itself.
+        gitoxide
+            .config_set(&ConfigScope::Local, "a.b", "c")
+            .unwrap();
+        assert_eq!(
+            gitoxide.config_get(&ConfigScope::Local, "a.b").unwrap(),
+            Some("c".to_owned())
+        );
         // Where gix fails, its own error, not `git`'s answer.
         assert!(matches!(
             gitoxide.resolve(OsStr::new("HEAD@{1}")),
