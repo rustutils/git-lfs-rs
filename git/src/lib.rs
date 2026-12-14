@@ -135,4 +135,19 @@ pub(crate) mod tests {
             assert!(status.success(), "git {args:?} failed");
         }
     }
+
+    /// A small random number generator, so that random tests repeat.
+    #[cfg(feature = "gitoxide")]
+    pub struct Rng(pub u64);
+
+    #[cfg(feature = "gitoxide")]
+    impl Rng {
+        /// A number below `n`.
+        pub fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
 }

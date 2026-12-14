@@ -740,7 +740,7 @@ fn gitoxide_only_runs_no_git() {
         .merged()
         .run()
         .fails()
-        .has("gitoxide doesn't support checking for changes")
+        .has("gitoxide doesn't support exporting history")
         .has("hint: set lfs.gitBackend to gitoxide to run `git` where gitoxide can't");
 }
 

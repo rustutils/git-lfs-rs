@@ -58,6 +58,81 @@ impl Pair {
     }
 }
 
+/// The paths of the files that differ between the trees of `from` and
+/// `to`, or with `to` `None`, that the commit `from` changed from its
+/// parent, as `git diff-tree --name-only -r --root <from> [<to>]` lists
+/// them: by path, with submodules. A root commit changed all of its files
+/// and a merge none.
+///
+/// Unsupported where gix can't find a revision, which Git may resolve.
+pub(super) fn changed_files(
+    repo: &gix::Repository,
+    from: &str,
+    to: Option<&str>,
+) -> Result<Vec<std::path::PathBuf>, GixError> {
+    use gix::object::tree::diff::ChangeDetached as Change;
+    let id = |rev: &str| match super::refs::resolve(repo, std::ffi::OsStr::new(rev))? {
+        Some(hex) => ObjectId::from_hex(hex.as_bytes()).or_gix(),
+        None => unsupported(Unsupported::Operation("revisions gix can't find")),
+    };
+    let tree = |id: ObjectId| -> Result<ObjectId, GixError> {
+        Ok(repo.find_object(id).or_gix()?.peel_to_tree().or_gix()?.id)
+    };
+    let (old, new) = match to {
+        Some(to) => (tree(id(from)?)?, tree(id(to)?)?),
+        None => {
+            let commit = repo
+                .find_object(id(from)?)
+                .or_gix()?
+                .peel_to_commit()
+                .or_gix()?;
+            let parents: Vec<ObjectId> = commit.parent_ids().map(|id| id.detach()).collect();
+            let old = match parents.as_slice() {
+                [] => repo.empty_tree().id,
+                [parent] => tree(*parent)?,
+                // Git shows no diff for a merge without `-m` or `-c`.
+                _ => return Ok(Vec::new()),
+            };
+            (old, commit.tree_id().or_gix()?.detach())
+        }
+    };
+    let old = repo.find_tree(old).or_gix()?;
+    let new = repo.find_tree(new).or_gix()?;
+    let mut options = gix::diff::Options::default();
+    options.track_path().track_rewrites(None);
+    let mut paths = Vec::new();
+    for change in repo.diff_tree_to_tree(&old, &new, options).or_gix()? {
+        let (location, modes) = match change {
+            Change::Addition {
+                location,
+                entry_mode,
+                ..
+            }
+            | Change::Deletion {
+                location,
+                entry_mode,
+                ..
+            } => (location, [entry_mode, entry_mode]),
+            Change::Modification {
+                location,
+                previous_entry_mode,
+                entry_mode,
+                ..
+            } => (location, [previous_entry_mode, entry_mode]),
+            Change::Rewrite { .. } => unreachable!("renames aren't tracked"),
+        };
+        // A directory isn't listed, but a file it replaced is.
+        if modes.iter().any(|mode| !mode.is_tree()) {
+            paths.push(location);
+        }
+    }
+    paths.sort();
+    Ok(paths
+        .iter()
+        .map(|path| crate::path_from_bytes(path))
+        .collect())
+}
+
 /// Compares trees as Git does.
 pub(super) struct TreeDiff<'r> {
     repo: &'r gix::Repository,
@@ -672,5 +747,112 @@ mod tests {
             &edited,
             &[("a/x", "c/x2"), ("b/y", "d/y2")],
         );
+    }
+
+    /// The ID that `git rev-parse` gives for `rev` in `dir`.
+    fn rev_parse(dir: &Path, rev: &str) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", rev])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn lists_changed_files_as_git_does() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        use crate::backend::{Backend, Shell};
+        let tmp = init_repo();
+        let dir = tmp.path();
+        let write = |path: &str, content: &str| {
+            let full = dir.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        };
+        let commit = |message: &str| {
+            run(dir, &["add", "-A"]);
+            run(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+            rev_parse(dir, "HEAD")
+        };
+        write("a", "a");
+        write("d/b", "b");
+        write("x", "x");
+        write("a.b/c", "c");
+        symlink("a", dir.join("l")).unwrap();
+        let root = commit("root");
+        write("a", "changed");
+        let b = dir.join("d/b");
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(dir.join("x")).unwrap();
+        write("x/inner", "now a directory");
+        std::fs::remove_file(dir.join("l")).unwrap();
+        write("l", "now a file");
+        let second = commit("second");
+        std::fs::remove_dir_all(dir.join("d")).unwrap();
+        write("d", "now a file");
+        let blob = "2e65efe2a145dda7ee51d1741299f848e5bf752e";
+        // After `git add -A`, which would remove a submodule without a
+        // directory.
+        run(dir, &["add", "-A"]);
+        run(
+            dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{blob},sub"),
+            ],
+        );
+        run(dir, &["commit", "-q", "-m", "third"]);
+        let third = rev_parse(dir, "HEAD");
+        run(dir, &["checkout", "-q", "-b", "side", &root]);
+        write("side", "side");
+        let side = commit("side");
+        run(dir, &["checkout", "-q", "main"]);
+        run(dir, &["merge", "-q", "--no-edit", "side"]);
+        let merge = rev_parse(dir, "HEAD");
+        run(
+            dir,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{},sub", "1".repeat(40)),
+            ],
+        );
+        run(dir, &["commit", "-q", "-m", "submodule moved"]);
+        let last = rev_parse(dir, "HEAD");
+        run(dir, &["tag", "-a", "-m", "tag", "v1", &second]);
+
+        let (mut gitoxide, _) = super::super::Gitoxide::open(dir).unwrap();
+        gitoxide.falls_back = false;
+        let shell = Shell::open(dir).0;
+        let commits = [&root, &second, &third, &side, &merge, &last];
+        let mut queries: Vec<(&str, Option<&str>)> = Vec::new();
+        for from in commits {
+            queries.push((from, None));
+            for to in commits {
+                queries.push((from, Some(to)));
+            }
+        }
+        queries.extend([
+            ("HEAD", None),
+            ("main~2", Some("v1")),
+            ("v1", None),
+            ("HEAD^{tree}", Some("side^{tree}")),
+        ]);
+        for (from, to) in queries {
+            assert_eq!(
+                gitoxide.changed_files(from, to).unwrap(),
+                shell.changed_files(from, to).unwrap(),
+                "{from} {to:?}"
+            );
+        }
+        // What Git refuses, gix doesn't answer.
+        for (from, to) in [("nothing", None), (blob, None), ("HEAD", Some("nothing"))] {
+            assert!(gitoxide.changed_files(from, to).is_err(), "{from} {to:?}");
+        }
     }
 }

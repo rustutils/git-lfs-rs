@@ -647,16 +647,7 @@ mod tests {
     }
 
     /// A deterministic xorshift generator.
-    struct Rng(u64);
-
-    impl Rng {
-        fn below(&mut self, n: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % n as u64) as usize
-        }
-    }
+    use crate::tests::Rng;
 
     #[test]
     fn writes_config_as_git_does() {

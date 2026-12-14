@@ -22,6 +22,7 @@ mod nogit;
 mod objects;
 mod refs;
 mod rev_list;
+mod status;
 mod tree_diff;
 
 use super::{Backend, DiffSide, HeaderReader, LogPointers, ObjectReader, Shell};
@@ -620,24 +621,34 @@ impl Backend for Gitoxide {
     }
 
     fn ls_files(&self, pathspec: Option<&OsStr>) -> Result<Vec<PathBuf>, BackendError> {
-        self.git("listing the index")?.ls_files(pathspec)
+        let prefix = self.prefix().unwrap_or_default();
+        let files = index::ls_files(&self.repo.to_thread_local(), &prefix, pathspec);
+        self.or_git("ls-files", files, || self.shell.ls_files(pathspec))
     }
 
     fn ls_files_excluded(&self, pattern: &OsStr) -> Result<Vec<PathBuf>, BackendError> {
-        self.git("listing ignored files in the index")?
-            .ls_files_excluded(pattern)
+        let prefix = self.prefix().unwrap_or_default();
+        let files = index::ls_files_excluded(&self.repo.to_thread_local(), &prefix, pattern);
+        self.or_git("ls-files --ignored", files, || {
+            self.shell.ls_files_excluded(pattern)
+        })
     }
 
     fn changed_files(&self, from: &str, to: Option<&str>) -> Result<Vec<PathBuf>, BackendError> {
-        self.git("listing changed files")?.changed_files(from, to)
+        let files = tree_diff::changed_files(&self.repo.to_thread_local(), from, to);
+        self.or_git("diff-tree", files, || self.shell.changed_files(from, to))
     }
 
     fn has_changes(&self, paths: &[&Path]) -> Result<bool, BackendError> {
-        self.git("checking files for changes")?.has_changes(paths)
+        let changed = status::has_changes(&self.repo.to_thread_local(), Some(paths));
+        self.or_git("status", changed, || self.shell.has_changes(paths))
     }
 
     fn has_tracked_changes(&self) -> Result<bool, BackendError> {
-        self.git("checking for changes")?.has_tracked_changes()
+        let changed = status::has_changes(&self.repo.to_thread_local(), None);
+        self.or_git("status --untracked-files=no", changed, || {
+            self.shell.has_tracked_changes()
+        })
     }
 
     fn rev_list_objects(
@@ -967,12 +978,12 @@ mod tests {
             matches!(
                 e,
                 BackendError::Gix(GixError::Unsupported {
-                    what: Unsupported::Operation("checking for changes"),
+                    what: Unsupported::Operation("refreshing the index"),
                     ..
                 })
             )
         };
-        assert!(refused(gitoxide.has_tracked_changes().unwrap_err()));
+        assert!(refused(gitoxide.refresh_index(None).unwrap_err()));
         // gix writes config itself.
         gitoxide
             .config_set(&ConfigScope::Local, "a.b", "c")
