@@ -7,9 +7,9 @@ license.workspace      = true
 publish                = false
 
 [dependencies]
-clap           = { workspace = true }
-clap_mangen    = { workspace = true }
-pulldown-cmark = { workspace = true }
+clap           = { workspace = true, features = ["string"] }
+clap_mangen    = "0.3"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex          = "1"
 git-lfs        = { workspace = true }
 

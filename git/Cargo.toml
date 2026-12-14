@@ -18,10 +18,10 @@ git-lfs-creds   = { workspace = true }
 git-lfs-pointer = { workspace = true }
 percent-encoding = { workspace = true }
 thiserror       = { workspace = true }
-gix-attributes  = { workspace = true }
-gix-glob        = { workspace = true }
+gix-attributes  = "0.38"
+gix-glob        = "0.30"
 bstr            = { workspace = true }
-gix             = { workspace = true, optional = true, features = ["sha1", "sha256", "index", "attributes", "revision", "parallel", "status"] }
+gix             = { version = "0.91", default-features = false, optional = true, features = ["sha1", "sha256", "index", "attributes", "revision", "parallel", "status"] }
 
 [features]
 # A backend that reads the repository with gix, in place of running git.

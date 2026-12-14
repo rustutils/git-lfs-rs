@@ -22,7 +22,7 @@ git-lfs-pointer = { workspace = true, features = ["serde"] }
 
 fastrand   = { workspace = true }
 flate2     = { workspace = true }
-futures    = { workspace = true }
+futures    = { version = "0.3", default-features = false, features = ["std"] }
 reqwest    = { workspace = true }
 ruzstd     = { workspace = true }
 serde      = { workspace = true }
@@ -31,7 +31,7 @@ tempfile   = { workspace = true }
 thiserror  = { workspace = true }
 time       = { workspace = true }
 tokio      = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "fs", "io-util", "time", "process"] }
-tokio-util = { workspace = true, features = ["io", "io-util"] }
+tokio-util = { version = "0.7", default-features = false, features = ["io", "io-util"] }
 
 [dev-dependencies]
 tokio      = { workspace = true, features = ["test-util"] }
