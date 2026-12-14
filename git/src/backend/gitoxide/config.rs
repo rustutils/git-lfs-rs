@@ -77,19 +77,13 @@ pub(super) fn blob(repo: &gix::Repository, revision: &str) -> Result<Option<Conf
     parse(&object.data).map(Some)
 }
 
-/// The last value of `key` in the repository's own config file, read
-/// now, as `git config --local --get` gives it.
+/// The last value of `key` in the config file at `path`, read now, as
+/// `git config --file <path> --get` gives it, trimmed. `None` if the file
+/// doesn't exist.
 ///
-/// Unsupported where Git's answer may differ: the file includes another,
-/// or `GIT_CONFIG` is set, which Git doesn't allow with `--local`.
-pub(super) fn local_value(
-    common_dir: &std::path::Path,
-    key: &str,
-) -> Result<Option<String>, GixError> {
-    if std::env::var_os("GIT_CONFIG").is_some() {
-        return unsupported(Unsupported::Config);
-    }
-    let bytes = match std::fs::read(common_dir.join("config")) {
+/// Unsupported where Git's answer may differ: the file includes another.
+pub(super) fn file_value(path: &std::path::Path, key: &str) -> Result<Option<String>, GixError> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error(e)),
@@ -99,7 +93,7 @@ pub(super) fn local_value(
         .into_iter()
         .rev()
         .find(|(k, _)| *k == key)
-        .map(|(_, v)| v))
+        .map(|(_, v)| v.trim().to_owned()))
 }
 
 /// The settings in `GIT_CONFIG_PARAMETERS`, which `git -c` passes on, as

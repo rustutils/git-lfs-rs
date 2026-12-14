@@ -340,6 +340,170 @@ pub(super) fn exists(repo: &gix::Repository, name: &OsStr) -> Result<bool, GixEr
     }
 }
 
+/// Point the ref with the full name `name` at `new`, if it points at
+/// `old` now, as `git update-ref <name> <new> <old>` does.
+///
+/// Where `HEAD` points at the ref, its reflog gets the entry too. An
+/// error where the update fails, so that Git says why, and where Git
+/// may do more: a reference-transaction hook, a reflog Git would append
+/// to with reflogs off, an identity or date Git finds itself, and
+/// object IDs it would resolve as revisions.
+pub(super) fn update(
+    repo: &gix::Repository,
+    hooks: &std::path::Path,
+    name: &OsStr,
+    new: &str,
+    old: &str,
+) -> Result<(), GixError> {
+    use gix::refs::Target;
+    use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
+
+    let name = name.as_encoded_bytes();
+    if !name.starts_with(b"refs/") {
+        return unsupported(Unsupported::Operation("refs outside refs/"));
+    }
+    let name = gix::refs::FullName::try_from(name.as_bstr()).or_gix()?;
+    let id = |hex: &str| match gix::ObjectId::from_hex(hex.as_bytes()) {
+        Ok(id) if id.kind() == repo.object_hash() => Ok(id),
+        _ => unsupported(Unsupported::Operation("revisions as object IDs")),
+    };
+    let (new, old) = (id(new)?, id(old)?);
+    if repo.config_snapshot().string("core.hooksPath").is_some()
+        || hooks.join("reference-transaction").exists()
+    {
+        return unsupported(Unsupported::Operation("reference-transaction hooks"));
+    }
+    // Git refuses a missing object, and anything but a commit on a
+    // branch.
+    let kind = repo.find_header(new).or_gix()?.kind();
+    if name.as_bstr().starts_with(b"refs/heads/") && kind != gix::object::Kind::Commit {
+        return unsupported(Unsupported::Operation("a branch at a non-commit"));
+    }
+    // Git also logs the update for `HEAD` where it points at the ref.
+    let head = repo.find_reference("HEAD").or_gix()?;
+    let via_head = head.target().try_name() == Some(name.as_ref());
+    if via_head && new == old {
+        // Git logs this for `HEAD` alone, and gix logs nothing.
+        return unsupported(Unsupported::Operation(
+            "updating the branch HEAD is on to itself",
+        ));
+    }
+    let mut logs = vec![name.as_ref()];
+    if via_head {
+        logs.push(head.name());
+    }
+    if repo.refs.write_reflog == gix::refs::store::WriteReflog::Disable {
+        // gix writes no reflog at all then, and Git appends to one that
+        // exists.
+        for log in logs {
+            if repo.refs.reflog_exists(log).or_gix()? {
+                return unsupported(Unsupported::Operation(
+                    "reflogs with core.logAllRefUpdates off",
+                ));
+            }
+        }
+    }
+    let time = reflog_time()?;
+    let committer = match repo.committer() {
+        Some(Ok(committer)) => committer,
+        _ => return unsupported(Unsupported::Operation("a reflog identity Git finds itself")),
+    };
+    if !plain_ident(committer.name) || !plain_ident(committer.email) {
+        return unsupported(Unsupported::Operation("a reflog identity Git cleans up"));
+    }
+    let committer = gix::actor::SignatureRef {
+        time: &time,
+        ..committer
+    };
+    let edit = RefEdit {
+        change: Change::Update {
+            log: LogChange {
+                mode: RefLog::AndReference,
+                force_create_reflog: false,
+                message: Default::default(),
+            },
+            expected: if old.is_null() {
+                PreviousValue::MustNotExist
+            } else {
+                PreviousValue::MustExistAndMatch(Target::Object(old))
+            },
+            new: Target::Object(new),
+        },
+        // gix splits an edit of `HEAD` into one of its reflog and one of
+        // the ref it points at, where the expected value is checked.
+        name: if via_head {
+            head.name().to_owned()
+        } else {
+            name
+        },
+        deref: via_head,
+    };
+    repo.edit_references_as(Some(edit), Some(committer))
+        .or_gix()?;
+    Ok(())
+}
+
+/// The time of a reflog entry now, as Git writes it: `GIT_COMMITTER_DATE`
+/// where it's set, otherwise the local time.
+///
+/// Unsupported for any date but `@<seconds> <offset>`, which Git parses
+/// in more ways.
+fn reflog_time() -> Result<String, GixError> {
+    let date = std::env::var("GIT_COMMITTER_DATE")
+        .ok()
+        .filter(|d| !d.is_empty());
+    let Some(date) = date else {
+        let now = gix::date::Time::now_local_or_utc();
+        return Ok(format_time(now.seconds, now.offset));
+    };
+    raw_date(&date)
+        .ok_or_else(|| GixError::unsupported(Unsupported::Variable("GIT_COMMITTER_DATE")))
+}
+
+/// The date `@<seconds> <offset>` as Git writes it, or `None` for any
+/// other form.
+fn raw_date(date: &str) -> Option<String> {
+    let (seconds, offset) = date.strip_prefix('@')?.split_once(' ')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let sign = match offset.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let (hours, minutes) = offset[1..].split_at_checked(2)?;
+    if !digits(seconds) || seconds.len() > 12 || !digits(hours) || !digits(minutes) {
+        return None;
+    }
+    let (hours, minutes): (i32, i32) = (hours.parse().ok()?, minutes.parse().ok()?);
+    if minutes >= 60 || offset.len() != 5 {
+        return None;
+    }
+    Some(format_time(
+        seconds.parse().ok()?,
+        sign * (hours * 3600 + minutes * 60),
+    ))
+}
+
+/// `seconds` and the `offset` from UTC in seconds, as Git writes a time:
+/// `1700000000 +0100`.
+fn format_time(seconds: i64, offset: i32) -> String {
+    let sign = if offset < 0 { '-' } else { '+' };
+    let minutes = offset.unsigned_abs() / 60;
+    format!("{seconds} {sign}{:02}{:02}", minutes / 60, minutes % 60)
+}
+
+/// Whether Git writes `part` of an identity as it is: not empty, without
+/// a character it drops, and without one it trims at either end.
+fn plain_ident(part: &gix::bstr::BStr) -> bool {
+    let crud = |b: &u8| *b <= b' ' || b",:;<>\"\\'".contains(b);
+    match (part.first(), part.last()) {
+        (Some(first), Some(last)) => {
+            !crud(first) && !crud(last) && !part.iter().any(|b| matches!(b, b'<' | b'>' | b'\n'))
+        }
+        _ => false,
+    }
+}
+
 /// The refs under any of `prefixes`, or all refs under `refs/`, sorted by
 /// name, as `git for-each-ref` lists them.
 ///
@@ -458,6 +622,292 @@ mod tests {
     use super::super::Gitoxide;
     use crate::backend::{Backend, Shell};
     use crate::tests::commit_helper::{commit_file, init_repo, run};
+
+    /// How a case of [`updates_refs_as_git_does`] goes for gix.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        /// gix writes what Git writes.
+        Same,
+        /// gix leaves it to Git.
+        Refused,
+        /// Both fail.
+        Fails,
+    }
+
+    /// Every file under `.git` that a ref update may touch, with the
+    /// times in reflogs left out.
+    fn ref_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+        let git = dir.join(".git");
+        let mut files = std::collections::BTreeMap::new();
+        let mut stack = vec![git.join("refs"), git.join("logs")];
+        for file in ["HEAD", "packed-refs"] {
+            if let Ok(text) = std::fs::read_to_string(git.join(file)) {
+                files.insert(file.to_owned(), text);
+            }
+        }
+        while let Some(path) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let name = path.strip_prefix(&git).unwrap().to_string_lossy();
+                let text = if name.starts_with("logs/") {
+                    text.lines().map(without_time).collect()
+                } else {
+                    text
+                };
+                files.insert(name.into_owned(), text);
+            }
+        }
+        files
+    }
+
+    /// A reflog line with its time replaced, and a newline. The offset
+    /// is kept.
+    fn without_time(line: &str) -> String {
+        let (head, message) = line
+            .split_once('\t')
+            .map_or((line, None), |(h, m)| (h, Some(m)));
+        let (rest, offset) = head.rsplit_once(' ').unwrap();
+        let (rest, seconds) = rest.rsplit_once(' ').unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(now.abs_diff(seconds.parse().unwrap()) < 600, "{line}");
+        match message {
+            Some(message) => format!("{rest} <time> {offset}\t{message}\n"),
+            None => format!("{rest} <time> {offset}\n"),
+        }
+    }
+
+    #[test]
+    fn updates_refs_as_git_does() {
+        use super::super::Unsupported;
+        use crate::tests::commit_helper::head_oid;
+        let tmp = init_repo();
+        let dir = tmp.path();
+        commit_file(&tmp, "a.txt", b"a");
+        let first = head_oid(&tmp);
+        commit_file(&tmp, "b.txt", b"b");
+        let second = head_oid(&tmp);
+        run(dir, &["branch", "packed-branch"]);
+        run(dir, &["tag", "packed"]);
+        run(dir, &["pack-refs", "--all"]);
+        commit_file(&tmp, "c.txt", b"c");
+        let third = head_oid(&tmp);
+        run(dir, &["branch", "other", &first]);
+        run(dir, &["tag", "light"]);
+        let blob = "2e65efe2a145dda7ee51d1741299f848e5bf752e";
+        let zero = "0".repeat(40);
+        use Outcome::*;
+        // The Git commands to run first, the ref, the new value, the old
+        // value, and how it goes.
+        type Case<'a> = (&'a [&'a [&'a str]], &'a str, &'a str, &'a str, Outcome);
+        let cases: &[Case] = &[
+            (&[], "refs/heads/main", &first, &third, Same),
+            (&[], "refs/heads/other", &second, &first, Same),
+            (&[], "refs/tags/light", &first, &third, Same),
+            (&[], "refs/heads/packed-branch", &third, &second, Same),
+            (&[], "refs/tags/packed", &third, &second, Same),
+            (&[], "refs/heads/new", &first, &zero, Same),
+            (&[], "refs/heads/main", &third, &third, Refused),
+            (&[], "refs/heads/other", &first, &first, Same),
+            (&[], "refs/tags/light", &third, &third, Same),
+            (
+                &[&["checkout", "-q", "--detach"]],
+                "refs/heads/main",
+                &first,
+                &third,
+                Same,
+            ),
+            (
+                &[&["config", "core.logAllRefUpdates", "always"]],
+                "refs/tags/light",
+                &first,
+                &third,
+                Same,
+            ),
+            (
+                &[&["config", "core.logAllRefUpdates", "false"]],
+                "refs/tags/light",
+                &first,
+                &third,
+                Same,
+            ),
+            (
+                &[&["config", "core.logAllRefUpdates", "false"]],
+                "refs/heads/other",
+                &second,
+                &first,
+                Refused,
+            ),
+            (
+                &[&["config", "core.hooksPath", "elsewhere"]],
+                "refs/heads/other",
+                &second,
+                &first,
+                Refused,
+            ),
+            (
+                &[
+                    &[
+                        "-c",
+                        "core.logAllRefUpdates=false",
+                        "checkout",
+                        "-q",
+                        "-b",
+                        "unlogged",
+                    ],
+                    &["config", "core.logAllRefUpdates", "false"],
+                ],
+                "refs/heads/unlogged",
+                &first,
+                &third,
+                Refused,
+            ),
+            (
+                &[&["config", "user.name", "A. N. Other."]],
+                "refs/heads/other",
+                &second,
+                &first,
+                Same,
+            ),
+            (
+                &[&["config", "user.name", "test,"]],
+                "refs/heads/other",
+                &second,
+                &first,
+                Refused,
+            ),
+            (
+                &[&["config", "user.email", " t@example.com"]],
+                "refs/heads/other",
+                &second,
+                &first,
+                Refused,
+            ),
+            (&[], "refs/heads/other", blob, &first, Refused),
+            (&[], "refs/heads/other", &second, &third, Fails),
+            (&[], "refs/heads/new", &second, &first, Fails),
+            (&[], "refs/heads/main", &second, &zero, Fails),
+            (&[], "refs/heads/other", "HEAD", &first, Refused),
+            (&[], "HEAD", &second, &third, Refused),
+        ];
+        let copy = |setup: &[&[&str]]| {
+            let copy = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new("cp")
+                .arg("-a")
+                .arg(dir.join("."))
+                .arg(copy.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            for args in setup {
+                run(copy.path(), args);
+            }
+            copy
+        };
+        for (setup, name, new, old, outcome) in cases {
+            let case = format!("{name} {new} {old} after {setup:?}");
+            let (by_gix, by_git) = (copy(setup), copy(setup));
+            let before = ref_files(by_gix.path());
+            let (mut gitoxide, _) = Gitoxide::open(by_gix.path()).unwrap();
+            gitoxide.falls_back = false;
+            let gix = gitoxide.update_ref(OsStr::new(name), new, old);
+            let git = Shell::open(by_git.path())
+                .0
+                .update_ref(OsStr::new(name), new, old);
+            match outcome {
+                Same => {
+                    gix.unwrap_or_else(|e| panic!("{case}: {e}"));
+                    git.unwrap();
+                    assert_eq!(ref_files(by_gix.path()), ref_files(by_git.path()), "{case}");
+                }
+                Refused => {
+                    assert!(
+                        matches!(
+                            gix,
+                            Err(crate::BackendError::Gix(
+                                crate::GixError::Unsupported { .. }
+                            ))
+                        ),
+                        "{case}: {gix:?}"
+                    );
+                    assert_eq!(ref_files(by_gix.path()), before, "{case}");
+                }
+                Fails => {
+                    assert!(gix.is_err() && git.is_err(), "{case}: {gix:?} {git:?}");
+                    assert_eq!(ref_files(by_gix.path()), before, "{case}");
+                }
+            }
+        }
+        // A reference-transaction hook runs only in Git.
+        let hooked = copy(&[]);
+        std::fs::create_dir_all(hooked.path().join(".git/hooks")).unwrap();
+        std::fs::write(hooked.path().join(".git/hooks/reference-transaction"), "").unwrap();
+        let repo = gix::open(hooked.path()).unwrap();
+        let hooks = hooked.path().join(".git/hooks");
+        assert!(matches!(
+            super::update(
+                &repo,
+                &hooks,
+                OsStr::new("refs/heads/other"),
+                &second,
+                &first
+            ),
+            Err(crate::GixError::Unsupported {
+                what: Unsupported::Operation("reference-transaction hooks"),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn reads_raw_dates_as_git_does() {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        commit_file(&tmp, "a.txt", b"a");
+        for (i, date) in [
+            "@1700000000 +0130",
+            "@0012 -0000",
+            "@5 -0745",
+            "@1700000000 +9959",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("refs/heads/dated-{i}");
+            let ours = super::raw_date(date).unwrap_or_else(|| panic!("{date}"));
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["update-ref", "-m", "x", &name, "HEAD"])
+                .env("GIT_COMMITTER_DATE", date)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let log = std::fs::read_to_string(dir.join(".git/logs").join(&name)).unwrap();
+            let line = log.lines().last().unwrap();
+            let time = line.split_once("> ").unwrap().1.split_once('\t').unwrap().0;
+            assert_eq!(ours, time, "{date}");
+        }
+        for date in [
+            "1700000000 +0000",
+            "@1700000000 +01",
+            "@1700000000 +0060",
+            "@x +0000",
+            "@1 0000",
+        ] {
+            assert_eq!(super::raw_date(date), None, "{date}");
+        }
+    }
 
     /// gix answers for an unborn `HEAD` itself, rather than asking Git.
     #[test]

@@ -69,7 +69,8 @@ Local changes to the vendored tests, which an update must keep:
 - **NTLM and Negotiate authentication**, and acting on `LFS-Authenticate`
   access modes. Wait for someone who needs it.
 - **`gitoxide-only` can't do everything.** The gitoxide backend still
-  hands ref and index updates, fetch and clone to `git`, so with
+  hands index updates, fetch and clone to `git`, and ref updates where a
+  reference-transaction hook would run, so with
   `lfs.gitBackend=gitoxide-only` those fail. Each is a `self.git(...)` call
   in `git/src/backend/gitoxide/mod.rs`, which names what it does.
 - **SOCKS proxies.** Upstream accepts a `socks5://` or `socks5h://` proxy

@@ -290,12 +290,14 @@ impl Gitoxide {
 }
 
 impl Gitoxide {
-    /// The config file `scope` names, as `git config` finds it to write.
+    /// The config file `scope` names, as `git config` finds it to read or
+    /// write.
     ///
     /// Unsupported where Git might pick another: where `GIT_CONFIG` is
     /// set, which Git refuses with a scope, for the system file unless
-    /// `GIT_CONFIG_SYSTEM` names it, for the worktree's file, and where
-    /// the global file depends on a relative path or a missing `HOME`.
+    /// `GIT_CONFIG_SYSTEM` names it, for the worktree's file, for `-`,
+    /// which is standard input, and where the global file depends on a
+    /// relative path or a missing `HOME`.
     fn config_path(&self, scope: &ConfigScope) -> Result<PathBuf, GixError> {
         if std::env::var_os("GIT_CONFIG").is_some() {
             return unsupported(Unsupported::Variable("GIT_CONFIG"));
@@ -310,12 +312,16 @@ impl Gitoxide {
         let var = |name| std::env::var_os(name).filter(|value| !value.is_empty());
         match scope {
             ConfigScope::Local => Ok(self.layout.common_dir.join("config")),
+            // Git reads and refuses to write standard input.
+            ConfigScope::File(path) if path == "-" => {
+                unsupported(Unsupported::Operation("config from standard input"))
+            }
             ConfigScope::File(path) => Ok(self.cwd.join(path)),
             ConfigScope::System => match var("GIT_CONFIG_SYSTEM") {
                 Some(path) => absolute(path.into()),
                 None => unsupported(Unsupported::Variable("GIT_CONFIG_SYSTEM")),
             },
-            ConfigScope::Worktree => unsupported(Unsupported::Operation("writing worktree config")),
+            ConfigScope::Worktree => unsupported(Unsupported::Operation("worktree config")),
             ConfigScope::Global => {
                 if let Some(path) = std::env::var_os("GIT_CONFIG_GLOBAL") {
                     return absolute(path.into());
@@ -437,13 +443,10 @@ impl Backend for Gitoxide {
     }
 
     fn config_get(&self, scope: &ConfigScope, key: &str) -> Result<Option<String>, BackendError> {
-        if *scope != ConfigScope::Local {
-            return self.git("reading one config file")?.config_get(scope, key);
-        }
-        let value = config::local_value(&self.layout.common_dir, key);
-        self.or_git("config --local --get", value, || {
-            self.shell.config_get(scope, key)
-        })
+        let value = self
+            .config_path(scope)
+            .and_then(|path| config::file_value(&path, key));
+        self.or_git("config --get", value, || self.shell.config_get(scope, key))
     }
 
     fn config_set(&self, scope: &ConfigScope, key: &str, value: &str) -> Result<(), BackendError> {
@@ -489,7 +492,11 @@ impl Backend for Gitoxide {
     }
 
     fn update_ref(&self, name: &OsStr, new: &str, old: &str) -> Result<(), BackendError> {
-        self.git("updating refs")?.update_ref(name, new, old)
+        let hooks = self.layout.common_dir.join("hooks");
+        let updated = refs::update(&self.repo.to_thread_local(), &hooks, name, new, old);
+        self.or_git("update-ref", updated, || {
+            self.shell.update_ref(name, new, old)
+        })
     }
 
     fn refs(&self, prefixes: &[&str]) -> Result<Vec<Ref>, BackendError> {
@@ -893,6 +900,63 @@ mod tests {
     }
 
     #[test]
+    fn reads_config_where_git_does() {
+        use crate::tests::commit_helper::{init_repo, run};
+        let tmp = init_repo();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(
+            sub.join("rel"),
+            "[a]\n\tb = one\n\tB = \" two \"\n[c \"D\"]\n\te = x\n",
+        )
+        .unwrap();
+        std::fs::write(sub.join("included"), "[include]\n\tpath = rel\n").unwrap();
+        run(tmp.path(), &["config", "a.b", "local"]);
+        let (mut gitoxide, _) = Gitoxide::open(&sub).unwrap();
+        let shell = Shell::open(&sub).0;
+        let absolute = ConfigScope::File(sub.join("rel"));
+        let scopes = [
+            ConfigScope::File("rel".into()),
+            absolute,
+            ConfigScope::File("missing".into()),
+            ConfigScope::Local,
+        ];
+        for scope in &scopes {
+            for key in ["a.b", "A.B", "c.D.e", "c.d.e", "nothing.here", "nosection"] {
+                gitoxide.falls_back = false;
+                assert_eq!(
+                    gitoxide.config_get(scope, key).unwrap(),
+                    shell.config_get(scope, key).unwrap(),
+                    "{key} in {scope:?}"
+                );
+            }
+        }
+        // Git reads what gix leaves to it.
+        for scope in [ConfigScope::File("included".into()), ConfigScope::Worktree] {
+            gitoxide.falls_back = false;
+            assert!(gitoxide.config_get(&scope, "a.b").is_err(), "{scope:?}");
+            gitoxide.falls_back = true;
+            assert_eq!(
+                gitoxide.config_get(&scope, "a.b").unwrap(),
+                shell.config_get(&scope, "a.b").unwrap(),
+                "{scope:?}"
+            );
+        }
+        gitoxide.falls_back = false;
+        assert!(
+            gitoxide
+                .config_get(&ConfigScope::File("-".into()), "a.b")
+                .is_err()
+        );
+        assert!(
+            gitoxide
+                .config_set(&ConfigScope::File("-".into()), "a.b", "c")
+                .is_err()
+        );
+        assert!(!sub.join("-").exists());
+    }
+
+    #[test]
     fn gitoxide_only_refuses_to_run_git() {
         use crate::tests::commit_helper::{commit_file, init_repo};
         let tmp = init_repo();
@@ -903,16 +967,12 @@ mod tests {
             matches!(
                 e,
                 BackendError::Gix(GixError::Unsupported {
-                    what: Unsupported::Operation("reading one config file"),
+                    what: Unsupported::Operation("checking for changes"),
                     ..
                 })
             )
         };
-        assert!(refused(
-            gitoxide
-                .config_get(&ConfigScope::Global, "a.b")
-                .unwrap_err()
-        ));
+        assert!(refused(gitoxide.has_tracked_changes().unwrap_err()));
         // gix writes config itself.
         gitoxide
             .config_set(&ConfigScope::Local, "a.b", "c")
