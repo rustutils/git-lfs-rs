@@ -38,7 +38,7 @@ use clap::{Args, Parser, Subcommand};
     // Suppress clap's version flag so we can emit a version in the
     // user-agent style that upstream git-lfs uses.
     disable_version_flag = true,
-    max_term_width = 100,
+    max_term_width = crate::help::MAX_WIDTH,
 )]
 pub struct Cli {
     /// Print the version banner and exit.

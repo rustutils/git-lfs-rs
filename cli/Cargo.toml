@@ -34,6 +34,7 @@ serde_json = { workspace = true }
 sha1       = "0.11"
 sha2       = { workspace = true }
 tempfile   = { workspace = true }
+terminal_size = "0.4"
 thiserror  = { workspace = true }
 time       = { workspace = true }
 tokio      = { workspace = true, features = ["rt-multi-thread", "signal"] }

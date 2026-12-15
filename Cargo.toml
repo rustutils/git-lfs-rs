@@ -21,12 +21,16 @@ lto = true
 codegen-units = 1
 panic = "abort"
 
-# The test server generates an RSA key at startup, which takes seconds
-# without optimizations.
+# The test server generates an RSA key at startup, which is about ten
+# times slower without optimizations. rsa does the arithmetic in
+# crypto-bigint and crypto-primes.
 [profile.dev.package.rsa]
 opt-level = 3
 
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
 opt-level = 3
 
 # profile for even smaller binaries (at the expense of some optimizations)

@@ -60,25 +60,14 @@ pub fn groups(root: &Command) -> Vec<(&'static str, Vec<&Command>)> {
         .collect()
 }
 
-/// `root`, with the grouped command list in its help.
+/// The widest the help gets, however wide the terminal.
+pub const MAX_WIDTH: usize = 100;
+
+/// `root`, with the grouped command list in its help, wrapped to the
+/// terminal's width.
 pub fn with_grouped_commands(root: Command) -> Command {
     let header = root.get_styles().get_header();
-    let width = GROUPS
-        .iter()
-        .flat_map(|(_, names)| names.iter())
-        .map(|name| name.len())
-        .max()
-        .unwrap_or(0);
-    let mut list = String::new();
-    for (heading, commands) in groups(&root) {
-        writeln!(list, "{header}{heading}:{header:#}").unwrap();
-        for command in commands {
-            let name = command.get_name();
-            let about = command.get_about().map(ToString::to_string);
-            writeln!(list, "  {name:width$}  {}", about.unwrap_or_default()).unwrap();
-        }
-        list.push('\n');
-    }
+    let list = command_list(&root, terminal_width().min(MAX_WIDTH));
     let template = format!(
         "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{list}\
          {header}Options:{header:#}\n{{options}}\n\n\
@@ -87,11 +76,77 @@ pub fn with_grouped_commands(root: Command) -> Command {
     root.help_template(template)
 }
 
+/// The width of the terminal on stdout, or `COLUMNS`, or 100, as clap
+/// finds it for the rest of the help.
+fn terminal_width() -> usize {
+    terminal_size::terminal_size()
+        .map(|(width, _)| usize::from(width.0))
+        .or_else(|| std::env::var("COLUMNS").ok()?.parse().ok())
+        .unwrap_or(100)
+}
+
+/// The commands of `root` under their headings, each with its summary
+/// wrapped to `columns`.
+fn command_list(root: &Command, columns: usize) -> String {
+    let header = root.get_styles().get_header();
+    let width = GROUPS
+        .iter()
+        .flat_map(|(_, names)| names.iter())
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0);
+    // The summaries start after the names, but get at least a few words
+    // a line in a narrow terminal.
+    let indent = width + 4;
+    let text_width = columns.saturating_sub(indent).max(20);
+    let mut list = String::new();
+    for (heading, commands) in groups(root) {
+        writeln!(list, "{header}{heading}:{header:#}").unwrap();
+        for command in commands {
+            let about = command.get_about().map(ToString::to_string);
+            let about = about.unwrap_or_default();
+            let mut lines = wrap(&about, text_width).into_iter();
+            let first = lines.next().unwrap_or_default();
+            writeln!(list, "  {:width$}  {first}", command.get_name()).unwrap();
+            for line in lines {
+                writeln!(list, "{:indent$}{line}", "").unwrap();
+            }
+        }
+        list.push('\n');
+    }
+    list
+}
+
+/// `text` split into lines of at most `width` characters, at spaces. A
+/// longer word gets a line of its own.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::args::Cli;
     use clap::CommandFactory;
+
+    /// The command tree, with no escape codes in its headings.
+    fn plain() -> Command {
+        Cli::command().styles(clap::builder::Styles::plain())
+    }
 
     #[test]
     fn groups_list_every_command_once() {
@@ -110,9 +165,7 @@ mod tests {
 
     #[test]
     fn help_lists_commands_under_their_headings() {
-        let help = with_grouped_commands(Cli::command())
-            .render_help()
-            .to_string();
+        let help = command_list(&plain(), MAX_WIDTH);
         let mut lines = help.lines();
         for (heading, names) in GROUPS {
             lines.find(|line| *line == format!("{heading}:")).unwrap();
@@ -121,5 +174,34 @@ mod tests {
                 assert!(line.starts_with(&format!("  {name} ")), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn summaries_wrap_to_the_width() {
+        let list = command_list(&plain(), 50);
+        assert!(
+            list.lines().all(|line| line.chars().count() <= 50),
+            "{list}"
+        );
+        // The summary of `ls-files` takes three lines at this width.
+        let mut lines = list
+            .lines()
+            .skip_while(|line| !line.starts_with("  ls-files "));
+        assert_eq!(
+            lines.next(),
+            Some("  ls-files         Show information about Git LFS")
+        );
+        assert_eq!(
+            lines.next(),
+            Some("                   files in the index and working")
+        );
+        assert_eq!(lines.next(), Some("                   tree"));
+    }
+
+    #[test]
+    fn wrap_breaks_at_spaces() {
+        assert_eq!(wrap("a bb ccc dddd", 6), ["a bb", "ccc", "dddd"]);
+        assert_eq!(wrap("toolongword x", 4), ["toolongword", "x"]);
+        assert_eq!(wrap("", 4), Vec::<String>::new());
     }
 }
