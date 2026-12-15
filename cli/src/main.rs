@@ -96,6 +96,11 @@ fn strip_backticks_in_arg(arg: Arg) -> Arg {
     arg
 }
 
+/// The command-line parser, with the commands grouped in its help.
+fn command() -> clap::Command {
+    git_lfs::help::with_grouped_commands(strip_backticks_in_help(Cli::command()))
+}
+
 /// The exit code for a command line that can't be parsed.
 const USAGE_ERROR: u8 = 127;
 
@@ -116,7 +121,7 @@ fn main() -> ExitCode {
     http_client::install_crypto_provider();
     install_panic_hook();
     interrupt::install();
-    let cmd = strip_backticks_in_help(Cli::command());
+    let cmd = command();
     // The completion scripts' request, handled before clap so that the
     // words being completed aren't parsed as our own arguments.
     // `args_os`, since `args` panics on an argument that isn't UTF-8.
@@ -152,7 +157,7 @@ fn main() -> ExitCode {
     }
     // Without a command, print the help and exit 0, like upstream.
     let Some(command) = cli.command else {
-        Cli::command().print_help().ok();
+        command().print_help().ok();
         return ExitCode::SUCCESS;
     };
     let result = dispatch(command);

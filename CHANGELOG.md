@@ -19,6 +19,9 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Changed
 
+- `git lfs help` lists the commands grouped by task, such as setup, locking
+  and maintenance, with Git's filters and hooks apart. The `git-lfs` man page
+  groups them the same way.
 - Fewer `git` processes, in commands that started one per object, path or
   commit:
   - `git lfs migrate import` reads blobs again through one `git cat-file`.

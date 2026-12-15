@@ -7,6 +7,7 @@
 //! - SYNOPSIS, the usage from clap
 //! - DESCRIPTION, from clap or from [`ManContent::description`]
 //! - OPTIONS
+//! - COMMANDS, grouped by task, on the `git-lfs` page only
 //! - the sections in [`ManContent::extra_sections`]
 //! - REPORTING BUGS
 //! - VERSION, in the man page only
@@ -30,6 +31,7 @@ pub fn render_man(
 
     // clap_mangen takes the title from the command's name, and a
     // subcommand doesn't inherit its parent's version.
+    let groups = man_command_groups(page_name, &cmd);
     let cmd = cmd.name(page_name.to_owned()).version(git_lfs::VERSION);
     let has_subcommands = cmd.get_subcommands().next().is_some();
     let man = clap_mangen::Man::new(cmd).section(section);
@@ -49,7 +51,9 @@ pub fn render_man(
     man.render_options_section(&mut out)?;
     // clap_mangen writes the SUBCOMMANDS heading even for a command with
     // none.
-    if has_subcommands {
+    if let Some(groups) = groups {
+        out.extend_from_slice(groups.as_bytes());
+    } else if has_subcommands {
         man.render_subcommands_section(&mut out)?;
     }
 
@@ -88,7 +92,12 @@ pub fn render_md(page_name: &str, cmd: &clap::Command, extras: &ManContent) -> S
         markdown::render_description(&mut out, cmd);
     }
 
-    markdown::render_options(&mut out, cmd);
+    if page_name == ROOT_PAGE {
+        markdown::render_options(&mut out, cmd, false);
+        markdown::render_command_groups(&mut out, &git_lfs::help::groups(cmd));
+    } else {
+        markdown::render_options(&mut out, cmd, true);
+    }
 
     for (title, body) in extras.extra_sections {
         out.push_str("## ");
@@ -105,6 +114,33 @@ pub fn render_md(page_name: &str, cmd: &clap::Command, extras: &ManContent) -> S
 
     // Turn the references to other man pages into links.
     post_process::for_markdown(out)
+}
+
+/// The page of the top-level command, which lists the commands in the
+/// groups of the top-level help.
+const ROOT_PAGE: &str = "git-lfs";
+
+/// The COMMANDS section of the `git-lfs` man page, in groff, in the
+/// format clap_mangen uses for SUBCOMMANDS. `None` for any other page.
+fn man_command_groups(page_name: &str, cmd: &clap::Command) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if page_name != ROOT_PAGE {
+        return None;
+    }
+    let mut out = String::from(".SH COMMANDS\n");
+    for (heading, commands) in git_lfs::help::groups(cmd) {
+        let _ = writeln!(out, ".SS {heading}");
+        for command in commands {
+            let page = format!("{ROOT_PAGE}-{}", command.get_name()).replace('-', "\\-");
+            let about = command
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let _ = writeln!(out, ".TP\n{page}(1)\n{about}");
+        }
+    }
+    Some(out)
 }
 
 /// `title` with only its first letter in upper case: `Examples` for

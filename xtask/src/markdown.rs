@@ -37,13 +37,19 @@ pub fn render_description(out: &mut String, cmd: &clap::Command) {
     let _ = writeln!(out, "{}\n", body.trim_end());
 }
 
-pub fn render_options(out: &mut String, cmd: &clap::Command) {
+/// Write the arguments, flags and subcommands of `cmd`. The subcommands are
+/// left out with `subcommands` false, for a page that lists them in
+/// groups with [`render_command_groups`].
+pub fn render_options(out: &mut String, cmd: &clap::Command, subcommands: bool) {
     let positionals: Vec<_> = cmd.get_arguments().filter(|a| a.is_positional()).collect();
     let flags: Vec<_> = cmd
         .get_arguments()
         .filter(|a| !a.is_positional() && !a.is_hide_set())
         .collect();
-    let subs: Vec<_> = cmd.get_subcommands().filter(|s| !s.is_hide_set()).collect();
+    let subs: Vec<_> = cmd
+        .get_subcommands()
+        .filter(|s| subcommands && !s.is_hide_set())
+        .collect();
 
     if positionals.is_empty() && flags.is_empty() && subs.is_empty() {
         return;
@@ -65,17 +71,35 @@ pub fn render_options(out: &mut String, cmd: &clap::Command) {
     }
     if !subs.is_empty() {
         let _ = writeln!(out, "### Subcommands\n");
-        for s in &subs {
-            let name = s.get_name();
-            let about = s.get_about().map(|s| s.to_string()).unwrap_or_default();
-            if about.is_empty() {
-                let _ = writeln!(out, "- `{name}`");
-            } else {
-                let _ = writeln!(out, "- `{name}`: {about}");
-            }
-        }
-        out.push('\n');
+        render_command_list(out, &subs);
     }
+}
+
+/// Write a Commands section, with the commands in `groups` under a
+/// heading each.
+pub fn render_command_groups(out: &mut String, groups: &[(&str, Vec<&clap::Command>)]) {
+    let _ = writeln!(out, "## Commands\n");
+    for (heading, commands) in groups {
+        let _ = writeln!(out, "### {heading}\n");
+        render_command_list(out, commands);
+    }
+}
+
+/// Write `commands` as a list, each with its one-line summary.
+fn render_command_list(out: &mut String, commands: &[&clap::Command]) {
+    for command in commands {
+        let name = command.get_name();
+        let about = command
+            .get_about()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if about.is_empty() {
+            let _ = writeln!(out, "- `{name}`");
+        } else {
+            let _ = writeln!(out, "- `{name}`: {about}");
+        }
+    }
+    out.push('\n');
 }
 
 /// Write one argument as a list item: its names and value placeholder,
