@@ -44,6 +44,9 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
   `lfs.ssh.autoMultiplex` off or an SSH client that can't share, use one
   connection, as upstream does. They opened up to `lfs.concurrentTransfers`
   connections, each its own SSH login. This is the default on Windows.
+- An API request redirected to another host gets credentials for that host
+  from the credential helpers, as upstream does. It went without, and failed
+  if that host needed them.
 
 ## [0.18.0] - 2026-12-08
 

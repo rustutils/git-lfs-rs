@@ -875,3 +875,23 @@ fn credentials_for_storage_ignore_remote_on_another_port() {
         .has("Uploading LFS objects: 100% (1/1), 1 B");
     t.assert_server_objects(name, &[&oid("a")], &[]);
 }
+
+/// A batch request redirected to another host gets that host's
+/// credentials, as in upstream since #3028. `localhost` redirects to
+/// 127.0.0.1, which wants `user:pass`, and has credentials of its own.
+#[test]
+fn credentials_for_the_host_a_request_is_redirected_to() {
+    let t = Test::new();
+    let name = "redirect-credentials";
+    let repo = t.remote_and_clone(name);
+    repo.lfs(["track", "*.dat"]).ok();
+    repo.write("a.dat", "redirected");
+    repo.git(["add", ".gitattributes", "a.dat"]).ok();
+    repo.git(["commit", "-m", "initial commit"]).ok();
+    t.write_creds("localhost", ":someone:else");
+    let url = format!("{}/redirect307/abs/{name}.git/info/lfs", t.localhost_url());
+    repo.git(["config", "lfs.url", &url]).ok();
+
+    repo.lfs(["push", "origin", "main"]).ok();
+    t.assert_server_objects(name, &[&oid("redirected")], &[]);
+}

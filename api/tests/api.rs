@@ -829,6 +829,170 @@ async fn redirect_on_the_same_origin_keeps_credentials() {
     batch_via_redirect(&server, &target).await;
 }
 
+/// A `Helper` with credentials for each host, recording the hosts it's
+/// asked about, and the credentials approved and rejected.
+#[derive(Default)]
+struct HostsHelper {
+    hosts: Vec<(String, Credentials)>,
+    fills: std::sync::Mutex<Vec<String>>,
+    approves: std::sync::Mutex<Vec<(String, String)>>,
+    rejects: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl HostsHelper {
+    fn new(hosts: &[(&MockServer, &str, &str)]) -> Arc<Self> {
+        let hosts = hosts
+            .iter()
+            .map(|(server, user, pass)| (host(server), Credentials::new(*user, *pass)))
+            .collect();
+        Arc::new(Self {
+            hosts,
+            ..Default::default()
+        })
+    }
+}
+
+/// `server`'s host and port, as a credential query has them.
+fn host(server: &MockServer) -> String {
+    Url::parse(&server.uri()).unwrap().authority().to_owned()
+}
+
+impl Helper for HostsHelper {
+    fn fill(&self, q: &Query) -> Result<Option<Credentials>, HelperError> {
+        self.fills.lock().unwrap().push(q.host.clone());
+        let found = self.hosts.iter().find(|(host, _)| *host == q.host);
+        Ok(found.map(|(_, creds)| creds.clone()))
+    }
+    fn approve(
+        &self,
+        q: &Query,
+        c: &Credentials,
+    ) -> Result<git_lfs_creds::HelperOutcome, HelperError> {
+        let entry = (q.host.clone(), c.username.clone());
+        self.approves.lock().unwrap().push(entry);
+        Ok(git_lfs_creds::HelperOutcome::Handled)
+    }
+    fn reject(
+        &self,
+        q: &Query,
+        c: &Credentials,
+    ) -> Result<git_lfs_creds::HelperOutcome, HelperError> {
+        let entry = (q.host.clone(), c.username.clone());
+        self.rejects.lock().unwrap().push(entry);
+        Ok(git_lfs_creds::HelperOutcome::Handled)
+    }
+}
+
+/// An endpoint on `first` that redirects every batch to `other`, which
+/// wants Basic auth as `bob:builder`.
+async fn redirect_to_authenticated_origin(first: &MockServer, other: &MockServer) {
+    let target = format!("{}/objects/batch", other.uri());
+    Mock::given(method("POST"))
+        .and(path("/objects/batch"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", target.as_str()))
+        .mount(first)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/objects/batch"))
+        .respond_with(AuthGate {
+            expected_basic: basic_value("bob", "builder"),
+            body_when_authed: json!({"objects": []}),
+        })
+        .mount(other)
+        .await;
+}
+
+/// As in upstream since #3028: the origin a request is redirected to gets
+/// its own credentials, once the endpoint's are in use.
+#[tokio::test]
+async fn redirect_to_another_origin_asks_for_its_credentials() {
+    let first = MockServer::start().await;
+    let other = MockServer::start().await;
+    redirect_to_authenticated_origin(&first, &other).await;
+
+    let helper = HostsHelper::new(&[(&first, "alice", "hunter2"), (&other, "bob", "builder")]);
+    let endpoint = Url::parse(&first.uri()).unwrap();
+    let client = Client::new(endpoint, Auth::None).with_credential_helper(helper.clone());
+    let req = BatchRequest::new(Operation::Download, vec![abc()]);
+    client
+        .batch(&req)
+        .await
+        .expect("the redirected batch succeeds");
+
+    // Anonymous at first, then with the endpoint's credentials, which
+    // lead to the other origin's.
+    assert_eq!(*helper.fills.lock().unwrap(), [host(&first), host(&other)]);
+    let received = other.received_requests().await.unwrap();
+    let last = received.last().unwrap();
+    assert_eq!(
+        last.headers.get("authorization").unwrap(),
+        basic_value("bob", "builder").as_str()
+    );
+    let mut approves = helper.approves.lock().unwrap().clone();
+    approves.sort();
+    let mut expected = vec![
+        (host(&first), "alice".to_owned()),
+        (host(&other), "bob".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(approves, expected);
+    // The endpoint's credentials never go to the other origin.
+    let alice = basic_value("alice", "hunter2");
+    assert!(received.iter().all(|r| {
+        let auth = r.headers.get("authorization").map(|v| v.to_str().unwrap());
+        auth != Some(alice.as_str())
+    }));
+}
+
+#[tokio::test]
+async fn redirect_rejects_the_other_origins_wrong_credentials() {
+    let first = MockServer::start().await;
+    let other = MockServer::start().await;
+    redirect_to_authenticated_origin(&first, &other).await;
+
+    let helper = HostsHelper::new(&[(&first, "alice", "hunter2"), (&other, "bob", "wrong")]);
+    let endpoint = Url::parse(&first.uri()).unwrap();
+    let client = Client::new(endpoint, Auth::None).with_credential_helper(helper.clone());
+    let req = BatchRequest::new(Operation::Download, vec![abc()]);
+    client.batch(&req).await.unwrap_err();
+
+    let rejects = helper.rejects.lock().unwrap().clone();
+    assert!(
+        rejects.contains(&(host(&other), "bob".to_owned())),
+        "{rejects:?}"
+    );
+    assert!(helper.approves.lock().unwrap().is_empty());
+}
+
+/// Without the endpoint's credentials in use, a redirected request goes
+/// out anonymously, without asking the helpers.
+#[tokio::test]
+async fn redirect_without_credentials_asks_for_none() {
+    let first = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/objects/batch"))
+        .respond_with(batch_ok())
+        .mount(&other)
+        .await;
+
+    let target = format!("{}/objects/batch", other.uri());
+    Mock::given(method("POST"))
+        .and(path("/objects/batch"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", target.as_str()))
+        .mount(&first)
+        .await;
+    let helper = HostsHelper::new(&[(&other, "bob", "builder")]);
+    let endpoint = Url::parse(&first.uri()).unwrap();
+    let client = Client::new(endpoint, Auth::None).with_credential_helper(helper.clone());
+    let req = BatchRequest::new(Operation::Download, vec![abc()]);
+    client.batch(&req).await.unwrap();
+
+    assert!(helper.fills.lock().unwrap().is_empty());
+    let received = other.received_requests().await.unwrap();
+    assert!(!received[0].headers.contains_key("authorization"));
+}
+
 #[tokio::test]
 async fn credentials_not_found_hides_the_url_password() {
     let server = MockServer::start().await;

@@ -5,7 +5,10 @@
 //! `newRequestForRetry` does neither, so clients built for Git LFS should
 //! disable reqwest's redirects and send requests with [`send_with_redirects`].
 
-use reqwest::header::{AUTHORIZATION, COOKIE, LOCATION};
+use std::future::Future;
+use std::pin::Pin;
+
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderValue, LOCATION};
 use reqwest::{Client, Request, Response, StatusCode, Url};
 
 use crate::error::{ApiError, RedirectError};
@@ -61,8 +64,22 @@ pub async fn send_with_redirects(
     request: Request,
     retries: u32,
 ) -> Result<Response, ApiError> {
+    send_with_redirects_authorized(client, request, retries, |_| Box::pin(async { None })).await
+}
+
+/// The `Authorization` to send to a URL on another origin, if any.
+pub(crate) type Authorization = Pin<Box<dyn Future<Output = Option<HeaderValue>> + Send>>;
+
+/// Like [`send_with_redirects`], but a redirect to another origin sends the
+/// `Authorization` that `authorize` gives for its URL, if any, as
+/// upstream's `doWithAuth` does for a redirected request.
+pub(crate) async fn send_with_redirects_authorized(
+    client: &Client,
+    request: Request,
+    retries: u32,
+    mut authorize: impl FnMut(Url) -> Authorization + Send,
+) -> Result<Response, ApiError> {
     let mut request = request;
-    let mut send_credentials = true;
     let mut redirects = 0;
     loop {
         let next = request.try_clone();
@@ -78,12 +95,14 @@ pub async fn send_with_redirects(
         if redirects == MAX_REDIRECTS {
             return Err(RedirectError::TooMany.into());
         }
+        // The request is a copy of the last one, so what's dropped here
+        // stays dropped on later redirects.
         if !redirect_keeps_credentials(next.url(), &location)? {
-            send_credentials = false;
-        }
-        if !send_credentials {
             next.headers_mut().remove(AUTHORIZATION);
             next.headers_mut().remove(COOKIE);
+            if let Some(value) = authorize(location.clone()).await {
+                next.headers_mut().insert(AUTHORIZATION, value);
+            }
         }
         *next.url_mut() = location;
         request = next;

@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::auth::{Auth, verbose_header_line};
 use crate::error::{ApiError, ResponseError};
-use crate::redirect::send_with_redirects;
+use crate::redirect::{Authorization, send_with_redirects, send_with_redirects_authorized};
 use crate::ssh::{SharedSshResolver, SshAuth};
 use crate::{CURL_LOG_TARGET, Operation};
 
@@ -551,16 +551,35 @@ impl Client {
             if let Some(line) = self.auth.lock().unwrap().verbose_line() {
                 log::trace!(target: CURL_LOG_TARGET, "> {line}");
             }
-            let resp = send_with_redirects(&self.http, build().build()?, retries).await?;
+            // With credentials for the endpoint, a redirect to another
+            // origin gets that origin's, as upstream's `getCreds` does.
+            let redirect_filled = Arc::new(Mutex::new(Vec::new()));
+            let authenticated = !matches!(*self.auth.lock().unwrap(), Auth::None);
+            let resp = match self.credentials.clone() {
+                Some(helper) if authenticated => {
+                    let authorize = redirect_authorizer(
+                        helper,
+                        self.use_http_path,
+                        self.fill_context(Vec::new(), Vec::new()),
+                        redirect_filled.clone(),
+                    );
+                    send_with_redirects_authorized(&self.http, build().build()?, retries, authorize)
+                        .await?
+                }
+                _ => send_with_redirects(&self.http, build().build()?, retries).await?,
+            };
+            let redirect_filled = std::mem::take(&mut *redirect_filled.lock().unwrap());
             let status = resp.status();
 
             if status.is_success() {
                 self.approve_filled().await;
+                self.settle_redirect_fills(redirect_filled, true).await;
                 return Ok(resp);
             }
             if status.as_u16() != 401 {
                 return Ok(resp);
             }
+            self.settle_redirect_fills(redirect_filled, false).await;
 
             let Some(helper) = self.credentials.clone() else {
                 return Ok(resp);
@@ -669,6 +688,27 @@ impl Client {
         }
     }
 
+    /// Approve or reject the credentials filled for redirects, as the
+    /// response to the redirected request says.
+    async fn settle_redirect_fills(&self, filled: Vec<(Query, Credentials)>, approve: bool) {
+        let Some(helper) = self.credentials.clone() else {
+            return;
+        };
+        if filled.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for (query, creds) in &filled {
+                let _ = if approve {
+                    helper.approve(query, creds)
+                } else {
+                    helper.reject(query, creds)
+                };
+            }
+        })
+        .await;
+    }
+
     /// Reject the filled credentials, if any, and fall back to no auth.
     async fn reject_filled(&self) {
         let snapshot = self.filled.lock().unwrap().take();
@@ -676,6 +716,37 @@ impl Client {
             let _ = tokio::task::spawn_blocking(move || helper.reject(&query, &creds)).await;
             *self.auth.lock().unwrap() = Auth::None;
         }
+    }
+}
+
+/// The callback that fills credentials for a URL a request is redirected
+/// to, on another origin than the endpoint, and adds each fill to `filled`.
+fn redirect_authorizer(
+    helper: Arc<dyn Helper>,
+    use_http_path: bool,
+    ctx: FillContext,
+    filled: Arc<Mutex<Vec<(Query, Credentials)>>>,
+) -> impl FnMut(Url) -> Authorization + Send {
+    move |url| {
+        let (helper, ctx, filled) = (helper.clone(), ctx.clone(), filled.clone());
+        Box::pin(async move {
+            let query = Query::from_url(&url);
+            let query = if use_http_path {
+                query
+            } else {
+                query.without_path()
+            };
+            let fill_query = query.clone();
+            let creds =
+                tokio::task::spawn_blocking(move || helper.fill_with_context(&fill_query, &ctx))
+                    .await
+                    .ok()?
+                    .ok()??;
+            let mut value = HeaderValue::try_from(Auth::from(&creds).header_value()?).ok()?;
+            value.set_sensitive(true);
+            filled.lock().unwrap().push((query, creds));
+            Some(value)
+        })
     }
 }
 
