@@ -40,6 +40,10 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
   in two worktrees, no longer write over each other's partial download. The
   second waits for the first, and one of them could fail with "can't save the
   download".
+- Pure SSH transfers without connection sharing, with
+  `lfs.ssh.autoMultiplex` off or an SSH client that can't share, use one
+  connection, as upstream does. They opened up to `lfs.concurrentTransfers`
+  connections, each its own SSH login. This is the default on Windows.
 
 ## [0.18.0] - 2026-12-08
 

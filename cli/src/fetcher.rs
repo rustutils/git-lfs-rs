@@ -721,12 +721,19 @@ impl SshPools {
     /// The pool for `operation`, with at least `size` slots.
     ///
     /// Starts the pool on first use, spawning its first connection. Later
-    /// calls grow it if they need more slots.
+    /// calls grow it if they need more slots. Without multiplexing it has
+    /// one slot, as in upstream, since each connection would be another
+    /// SSH login.
     pub(crate) fn get(
         &self,
         operation: Operation,
         size: usize,
     ) -> Result<Arc<Pool>, ConnectionError> {
+        let size = if self.multiplex_enabled && self.variant.supports_multiplex() {
+            size
+        } else {
+            1
+        };
         let mut pools = self.pools.lock().unwrap();
         if let Some(pool) = pools.get(&operation) {
             pool.reserve(size);

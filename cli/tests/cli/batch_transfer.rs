@@ -226,6 +226,45 @@ fn batch_transfers_with_ssh_endpoint_and_multiple_objects_exceeding_workers_git_
     push_and_clone_over_ssh(&t, &repo, name, &files, 2);
 }
 
+/// Without multiplexing, each connection would be its own SSH login, so
+/// pure SSH transfers over one connection, as upstream has since #5136.
+#[test]
+fn batch_transfers_with_ssh_endpoint_without_multiplexing_use_one_connection() {
+    let t = Test::new();
+    t.pure_ssh();
+    let name = "batch-ssh-transfer-no-multiplex";
+    let files: Vec<String> = (1..=8).map(|i| format!("test{i}.dat")).collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let repo = commit_files(&t, name, &files);
+    let url = t.ssh_remote(name);
+    repo.git(["config", "lfs.url", &url]).ok();
+    t.git_config_global("lfs.ssh.autoMultiplex", "false");
+
+    let sessions = |run: &Run, direction: &str| {
+        let repo = format!("{name}.git");
+        let direction = format!(" {direction}");
+        let execs = run.lines_with(&["exec: lfs-ssh-echo", "git-lfs-transfer ", &repo, &direction]);
+        assert!(execs.iter().all(|l| !l.contains("ControlMaster")), "{run}");
+        execs.len()
+    };
+    let run = traced(&repo, &["push", "origin", "main"]);
+    assert_eq!(sessions(&run, "upload"), 1, "{run}");
+    for file in &files {
+        t.assert_remote_object(name, &oid(file), file.len() as u64);
+    }
+
+    let dir = format!("{name}-2");
+    let run = t
+        .command(t.dir(), "git")
+        .args(["clone", &url, &dir])
+        .env("GIT_TRACE", "1")
+        .merged()
+        .run()
+        .ok();
+    assert_eq!(sessions(&run, "download"), 1, "{run}");
+    t.repo(&dir).lfs(["fsck"]).ok();
+}
+
 /// When the server refuses an object, the SSH connection is kept for the next
 /// one.
 #[cfg(unix)]

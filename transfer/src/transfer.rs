@@ -380,6 +380,9 @@ impl Transfer {
         // The adapter name, for upstream's `tq: starting transfer adapter`
         // trace.
         let mut adapter = "basic";
+        // A pure SSH pool may have fewer connections than there are
+        // workers, and each transfer holds one.
+        let mut concurrency = self.config.concurrency.max(1);
         let standalone = self
             .config
             .standalone
@@ -401,6 +404,7 @@ impl Transfer {
             Backend::Ssh(ssh_backend) => match ssh_backend.dispatch_async(op).await {
                 Transport::Pool(pool) => {
                     adapter = "ssh";
+                    concurrency = concurrency.min(pool.capacity());
                     until_cancelled(&self.cancel, ssh::batch(pool, &req)).await?
                 }
                 Transport::Http(http) => {
@@ -445,7 +449,7 @@ impl Transfer {
             adapter = "tus";
         }
 
-        let limit = Arc::new(Semaphore::new(self.config.concurrency.max(1)));
+        let limit = Arc::new(Semaphore::new(concurrency));
         let free_slots = Arc::new(std::sync::Mutex::new(
             session
                 .zstd_slots
