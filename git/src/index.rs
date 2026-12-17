@@ -125,4 +125,79 @@ mod tests {
         assert!(!any_has_changes(&repo, &paths[..3000]).unwrap());
         assert!(!any_has_changes(&repo, &[]).unwrap());
     }
+
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn changes_stages_and_commits_through_the_backend() {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        commit_file(&tmp, "a.txt", b"a");
+        commit_file(&tmp, "b.txt", b"b");
+        let repo = Repo::open(dir).unwrap();
+        let a = [OsString::from("a.txt")];
+        let b = [OsString::from("b.txt")];
+
+        std::fs::write(dir.join("a.txt"), "a2").unwrap();
+        assert!(has_changes(&repo, Path::new("a.txt")));
+        assert!(!has_changes(&repo, Path::new("b.txt")));
+        assert!(has_tracked_changes(&repo).unwrap());
+        assert!(!has_staged_changes(&repo, &a).unwrap());
+        add(&repo, &a).unwrap();
+        assert!(has_staged_changes(&repo, &a).unwrap());
+
+        checkout_head(&repo).unwrap();
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"a");
+        assert!(!has_tracked_changes(&repo).unwrap());
+
+        std::fs::write(dir.join("a.txt"), "a3").unwrap();
+        add(&repo, &a).unwrap();
+        std::fs::write(dir.join("b.txt"), "b3").unwrap();
+        commit_only(&repo, OsStr::new("only b"), &b).unwrap();
+        assert_eq!(git_out(dir, &["show", "HEAD:b.txt"]), "b3");
+        assert_eq!(git_out(dir, &["show", "HEAD:a.txt"]), "a");
+        assert!(has_staged_changes(&repo, &a).unwrap());
+        assert_eq!(
+            changed_files(&repo, "HEAD", None).unwrap(),
+            [Path::new("b.txt")]
+        );
+
+        assert_eq!(
+            ls_files(&repo, None).unwrap(),
+            [Path::new("a.txt"), Path::new("b.txt")]
+        );
+        assert_eq!(
+            ls_files(&repo, Some(OsStr::new("b*"))).unwrap(),
+            [Path::new("b.txt")]
+        );
+        // A pathspec Git refuses lists nothing.
+        assert!(
+            ls_files(&repo, Some(OsStr::new(":(nonsense)a")))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(ls_files_excluded(&repo, OsStr::new("a.*")), ["a.txt"]);
+
+        // A file whose cached times are out of date looks changed to Git
+        // until the index is refreshed.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("b.txt"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(git_out(dir, &["diff-files", "--name-only"]), "b.txt\n");
+        refresh(&repo, &[PathBuf::from("b.txt")]).unwrap();
+        assert_eq!(git_out(dir, &["diff-files", "--name-only"]), "");
+    }
 }

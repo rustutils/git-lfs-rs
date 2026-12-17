@@ -1285,4 +1285,138 @@ mod tests {
             }
         }
     }
+
+    fn resolved(repo: &Path, remote: Option<&str>) -> Result<String, EndpointError> {
+        resolve_endpoint_for(
+            &crate::Repo::open(repo).unwrap(),
+            remote,
+            Operation::Download,
+        )
+        .map(|info| info.url)
+    }
+
+    /// A default remote with no URL of its own, such as the `.` of a
+    /// branch that tracks a local one, gives way to `origin`. One with
+    /// either URL is kept.
+    #[test]
+    fn a_default_remote_without_a_url_gives_way_to_origin() {
+        let _g = lock_env();
+        unsafe { std::env::remove_var("GIT_LFS_URL") };
+        let repo = fresh_repo();
+        let set = |k: &str, v: &str| git_in(repo.path(), &["config", "--local", k, v]);
+        set("remote.origin.url", "https://origin.test/r.git");
+        set("remote.up.url", "https://up.test/r.git");
+        set("remote.lfsonly.lfsurl", "https://lfsonly.test/lfs");
+        for (default, url) in [
+            (".", "https://origin.test/r.git/info/lfs"),
+            ("up", "https://up.test/r.git/info/lfs"),
+            ("lfsonly", "https://lfsonly.test/lfs"),
+        ] {
+            set("remote.lfsdefault", default);
+            assert_eq!(resolved(repo.path(), None).unwrap(), url, "{default}");
+        }
+    }
+
+    /// With no remote, the URL of the last `git fetch` is used, but not
+    /// for a remote the caller named.
+    #[test]
+    fn the_last_fetch_gives_the_url_when_no_remote_is_named() {
+        let _g = lock_env();
+        unsafe { std::env::remove_var("GIT_LFS_URL") };
+        let repo = fresh_repo();
+        let fetch_head = repo.path().join(".git/FETCH_HEAD");
+        let oid = "a".repeat(40);
+        std::fs::write(
+            &fetch_head,
+            format!("{oid}\t\tbranch 'main' of https://fetched.test/r\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved(repo.path(), None).unwrap(),
+            "https://fetched.test/r.git/info/lfs"
+        );
+        let err = resolved(repo.path(), Some("nothing")).unwrap_err();
+        assert!(matches!(err, EndpointError::Unresolved(_)), "{err:?}");
+
+        std::fs::remove_file(&fetch_head).unwrap();
+        std::fs::create_dir(&fetch_head).unwrap();
+        let err = resolved(repo.path(), None).unwrap_err();
+        assert!(matches!(err, EndpointError::FetchHead { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_url_can_stand_for_the_remote() {
+        let _g = lock_env();
+        unsafe { std::env::remove_var("GIT_LFS_URL") };
+        let repo = fresh_repo();
+        assert_eq!(
+            resolved(repo.path(), Some("https://direct.test/r")).unwrap(),
+            "https://direct.test/r.git/info/lfs"
+        );
+        assert!(looks_like_url("https://host/repo"));
+        assert!(looks_like_url("git@host:repo"));
+        assert!(!looks_like_url("host:repo"));
+    }
+
+    /// The branch's remote, then `remote.lfsdefault`, then the only
+    /// remote, then `origin`.
+    #[test]
+    fn default_remote_follows_upstream_order() {
+        let repo = fresh_repo();
+        let default = || default_remote(&crate::Repo::open(repo.path()).unwrap()).unwrap();
+        assert_eq!(default(), "origin");
+        git_in(
+            repo.path(),
+            &["remote", "add", "solo", "https://solo.test/r"],
+        );
+        assert_eq!(default(), "solo");
+        git_in(repo.path(), &["remote", "add", "two", "https://two.test/r"]);
+        assert_eq!(default(), "origin");
+        git_in(repo.path(), &["config", "remote.lfsdefault", "two"]);
+        assert_eq!(default(), "two");
+        git_in(repo.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git_in(repo.path(), &["config", "branch.main.remote", "solo"]);
+        assert_eq!(default(), "solo");
+    }
+
+    /// Nothing that could be a URL or `host:path` is a local path, even a
+    /// directory of that name. A relative path must exist.
+    #[test]
+    fn local_path_url_refuses_what_is_not_a_path() {
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path();
+        std::fs::create_dir(cwd.join("host:path")).unwrap();
+        std::fs::create_dir(cwd.join("repo")).unwrap();
+        for s in ["", "/x://y", "missing", "host:path"] {
+            assert_eq!(local_path_url(cwd, s), None, "{s:?}");
+        }
+        assert!(local_path_url(cwd, "repo").is_some());
+        assert!(local_path_url(cwd, cwd.join("repo").to_str().unwrap()).is_some());
+    }
+
+    #[test]
+    fn a_port_is_only_digits() {
+        for port in ["22", "65535"] {
+            assert!(is_port(port), "{port}");
+        }
+        for port in ["", "+22", "65536", "2a"] {
+            assert!(!is_port(port), "{port}");
+        }
+    }
+
+    /// The port follows the host's colon, not a colon in the user.
+    #[test]
+    fn a_colon_in_the_user_is_not_the_port() {
+        let host = SshHost::split_port("us:@host:22");
+        assert_eq!(host.user_and_host, "us:@host");
+        assert_eq!(host.port.as_deref(), Some("22"));
+    }
+
+    #[test]
+    fn bare_ssh_split_needs_a_host_and_a_path() {
+        for s in ["./a:b", "/a:b", ":path", "host:"] {
+            assert_eq!(bare_ssh_split(s), None, "{s}");
+        }
+        assert_eq!(bare_ssh_split("@[::1]:p"), Some(("@[::1]", "p")));
+    }
 }

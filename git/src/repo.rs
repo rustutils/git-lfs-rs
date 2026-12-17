@@ -258,6 +258,9 @@ mod tests {
         assert_eq!(repo.git_dir().unwrap(), root.join(".git"));
         assert_eq!(repo.common_dir().unwrap(), root.join(".git"));
         assert_eq!(repo.lfs_dir().unwrap(), root.join(".git/lfs"));
+        assert_eq!(repo.is_inside_work_tree(), Some(true));
+        assert_eq!(repo.is_inside_git_dir(), Some(false));
+        assert_eq!(repo.prefix().as_deref(), Some("a/b/"));
     }
 
     #[test]
@@ -286,6 +289,24 @@ mod tests {
         assert!(!repo.is_bare());
         assert_eq!(repo.git_dir().unwrap(), git_dir);
         assert!(repo.work_tree().is_err());
+        assert_eq!(repo.is_inside_work_tree(), Some(false));
+        assert_eq!(repo.is_inside_git_dir(), Some(true));
+    }
+
+    /// Git's version, and the Git directory of another repository.
+    #[test]
+    fn asks_git_about_itself_and_other_repositories() {
+        let tmp = init_repo();
+        let other = init_repo();
+        let repo = Repo::open(tmp.path()).unwrap();
+        let version = git_version(&repo).unwrap();
+        assert!(version.starts_with("git version 2."), "{version}");
+        let sub = other.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(
+            git_dir_at(&repo, &sub).unwrap().canonicalize().unwrap(),
+            other.path().canonicalize().unwrap().join(".git")
+        );
     }
 
     #[test]

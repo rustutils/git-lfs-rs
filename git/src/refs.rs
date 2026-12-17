@@ -424,4 +424,123 @@ mod tests {
             None
         );
     }
+
+    /// Commit `a.txt` with `content`, committed at `seconds` after the epoch.
+    fn commit_at(dir: &std::path::Path, content: &str, seconds: u64) -> String {
+        std::fs::write(dir.join("a.txt"), content).unwrap();
+        commit_helper::run(dir, &["add", "a.txt"]);
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["commit", "--quiet", "-m", content])
+            .env("GIT_COMMITTER_DATE", format!("@{seconds} +0000"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        resolve(&crate::Repo::open(dir).unwrap(), "HEAD").unwrap()
+    }
+
+    #[test]
+    fn asks_the_backend_about_refs() {
+        let tmp = commit_helper::init_repo();
+        let dir = tmp.path();
+        let first = commit_at(dir, "one", 1_000_000_000);
+        let second = commit_at(dir, "two", 1_100_000_000);
+        commit_helper::run(dir, &["branch", "feature", &first]);
+        commit_helper::run(dir, &["update-ref", "refs/remotes/origin/main", &second]);
+        let repo = crate::Repo::open(dir).unwrap();
+
+        assert_eq!(resolve(&repo, "main~1").as_deref(), Some(first.as_str()));
+        assert_eq!(resolve(&repo, "nothing"), None);
+        assert_eq!(
+            committer_time(&repo, "HEAD"),
+            Some(UNIX_EPOCH + std::time::Duration::from_secs(1_100_000_000))
+        );
+        assert_eq!(
+            symbolic_full_name(&repo, "HEAD").as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(abbrev_ref(&repo, "HEAD").as_deref(), Some("main"));
+        assert_eq!(
+            full_name(&repo, OsStr::new("feature")).unwrap(),
+            b"refs/heads/feature"
+        );
+        assert!(exists(&repo, OsStr::new("refs/heads/feature")));
+        assert!(!exists(&repo, OsStr::new("refs/heads/nothing")));
+        assert_eq!(
+            remote_branches_containing(&repo, &second),
+            Some(vec!["origin/main".to_owned()])
+        );
+        let names: Vec<Vec<u8>> = list(&repo, &["refs/heads/"])
+            .unwrap()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(
+            names,
+            [b"refs/heads/feature".to_vec(), b"refs/heads/main".to_vec()]
+        );
+
+        let feature = OsStr::new("refs/heads/feature");
+        assert!(update(&repo, feature, &second, &second).is_err());
+        update(&repo, feature, &second, &first).unwrap();
+        assert_eq!(resolve(&repo, "feature"), Some(second));
+
+        let other = tempfile::TempDir::new().unwrap();
+        let wt = other.path().join("wt");
+        commit_helper::run(
+            dir,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                wt.to_str().unwrap(),
+                "feature",
+            ],
+        );
+        let dirs: Vec<_> = worktrees(&repo)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.dir.canonicalize().unwrap())
+            .collect();
+        assert_eq!(
+            dirs,
+            [dir.canonicalize().unwrap(), wt.canonicalize().unwrap()]
+        );
+    }
+
+    /// A ref committed at exactly `since` is recent.
+    #[test]
+    fn recent_branches_keeps_a_ref_from_the_cutoff() {
+        let tmp = commit_helper::init_repo();
+        commit_at(tmp.path(), "one", 1_000_000_000);
+        let since = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let refs =
+            recent_branches(&crate::Repo::open(tmp.path()).unwrap(), since, true, None).unwrap();
+        assert_eq!(refs.len(), 1);
+    }
+
+    /// Pushing goes to the branch it merges from where `push.default`
+    /// says so, and else to the branch of the same name.
+    #[test]
+    fn push_refspec_follows_push_default() {
+        let tmp = commit_helper::init_repo();
+        let dir = tmp.path();
+        commit_helper::commit_file(&tmp, "a.txt", b"a");
+        commit_helper::run(dir, &["remote", "add", "origin", "https://example.com/a"]);
+        commit_helper::run(dir, &["remote", "add", "other", "https://example.com/b"]);
+        commit_helper::run(dir, &["config", "branch.main.remote", "origin"]);
+        commit_helper::run(dir, &["config", "branch.main.merge", "refs/heads/up"]);
+        let refspec =
+            |remote| push_refspec_for(&crate::Repo::open(dir).unwrap(), remote, "main").unwrap();
+
+        assert_eq!(refspec(Some("origin")), "refs/heads/up");
+        assert_eq!(refspec(Some("other")), "refs/heads/main");
+        commit_helper::run(dir, &["config", "remote.pushDefault", "other"]);
+        assert_eq!(refspec(None), "refs/heads/main");
+        commit_helper::run(dir, &["config", "push.default", "upstream"]);
+        assert_eq!(refspec(Some("other")), "refs/heads/up");
+        commit_helper::run(dir, &["config", "push.default", "current"]);
+        assert_eq!(refspec(Some("origin")), "refs/heads/main");
+    }
 }

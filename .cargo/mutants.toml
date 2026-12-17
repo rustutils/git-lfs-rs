@@ -44,6 +44,12 @@ exclude_re = [
     'replace (==|&&|<) with (!=|\|\||<=) in read_pointers',
     'match guard .* in read_pointers',
     'replace < with <= in scan_tree',
+    # Searching from the `@` rather than after it finds the same colon or
+    # bracket, since the `@` is neither.
+    'replace \+ with \* in SshHost::split_port',
+    'replace \+ with \* in bare_ssh_split',
+    # Git can't be made to fail to run in a test.
+    'match guard .* with true in ls_files',
 ]
 
 # cargo mutants adds mutants.out to this.
