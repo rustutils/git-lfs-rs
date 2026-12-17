@@ -218,6 +218,36 @@ mod tests {
     }
 
     #[test]
+    fn copy_and_hash_retries_interrupted_reads() {
+        struct InterruptedOnce<'a>(bool, &'a [u8]);
+        impl Read for InterruptedOnce<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !std::mem::replace(&mut self.0, true) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.1.read(buf)
+            }
+        }
+        let (oid, size) =
+            copy_and_hash(&mut InterruptedOnce(false, b"hello"), &mut io::sink()).unwrap();
+        assert_eq!((oid, size), (Oid::digest(b"hello"), 5));
+    }
+
+    #[test]
+    fn bytes_are_the_sha256() {
+        let expected: [u8; 32] = Sha256::digest(b"hello").into();
+        assert_eq!(Oid::digest(b"hello").as_bytes(), &expected);
+    }
+
+    #[test]
+    fn debug_shows_the_hex() {
+        assert_eq!(
+            format!("{:?}", Oid::EMPTY),
+            "Oid(e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)"
+        );
+    }
+
+    #[test]
     fn empty_is_the_hash_of_empty_input() {
         assert_eq!(
             Oid::EMPTY.to_string(),

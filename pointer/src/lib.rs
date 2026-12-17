@@ -505,6 +505,12 @@ mod tests {
     }
 
     #[test]
+    fn only_size_zero_is_empty() {
+        assert!(Pointer::empty().is_empty());
+        assert!(!Pointer::new(sha(SAMPLE_OID_HEX), 1).is_empty());
+    }
+
+    #[test]
     fn parse_extensions_sorted() {
         let input = format!(
             "version {VERSION_LATEST}\n\
@@ -683,7 +689,7 @@ mod tests {
         let err = Pointer::parse(s.as_bytes()).unwrap_err();
         assert!(matches!(
             err,
-            DecodeError::NotAPointer(NotAPointerReason::ExtraLine { .. })
+            DecodeError::NotAPointer(NotAPointerReason::ExtraLine { line: 4, .. })
         ));
     }
 
@@ -700,6 +706,7 @@ mod tests {
             err,
             DecodeError::Malformed(MalformedReason::InvalidVersion(_))
         ));
+        assert!(!err.is_not_a_pointer());
     }
 
     #[test]

@@ -4,3 +4,5 @@
 /tests/scutiger
 /tests/test_count
 /tests/test_count.lock
+/mutants.out
+/mutants.out.old

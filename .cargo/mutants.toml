@@ -1,0 +1,7 @@
+# Settings for cargo mutants.
+
+# Run the tests behind features too, such as the pointer crate's serde.
+additional_cargo_args = ["--all-features"]
+
+# The nibbles in an OID's byte don't overlap, so this mutant is equivalent.
+exclude_re = ['replace \| with \^ in Oid::from_hex']
