@@ -521,4 +521,29 @@ mod tests {
         let err = Reader::new(Cursor::new(wire)).read_packet().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn flush_flushes_the_writer_underneath() {
+        let mut writer = Writer::new(std::io::BufWriter::new(Vec::new()));
+        writer.write_flush().unwrap();
+        assert!(writer.get_mut().get_ref().is_empty());
+        writer.flush().unwrap();
+        assert_eq!(writer.get_mut().get_ref(), b"0000");
+    }
+
+    /// A write that fills a partly full packet sends it, and keeps the rest.
+    #[test]
+    fn sink_fills_a_partly_full_packet() {
+        let mut buf = Vec::new();
+        let mut writer = Writer::new(&mut buf);
+        let mut sink = Sink::new(&mut writer);
+        sink.write_all(&[b'x'; 100]).unwrap();
+        sink.write_all(&vec![b'y'; MAX_DATA]).unwrap();
+        sink.flush().unwrap();
+        drop(sink);
+        let mut r = Reader::new(Cursor::new(&buf));
+        let p1 = r.read_packet().unwrap().into_data().unwrap().unwrap();
+        let p2 = r.read_packet().unwrap().into_data().unwrap().unwrap();
+        assert_eq!((p1.len(), p2.len()), (MAX_DATA, 100));
+    }
 }

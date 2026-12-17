@@ -123,4 +123,18 @@ mod tests {
         let unstaged = diff_index(&Repo::open(repo.path()).unwrap(), "HEAD", false).unwrap();
         assert!(unstaged.is_empty(), "{unstaged:?}");
     }
+
+    #[test]
+    fn the_path_is_the_new_one_for_a_rename() {
+        let mut entry = DiffEntry {
+            src_name: "old".into(),
+            src_name_bytes: b"old\xff".to_vec(),
+            ..DiffEntry::default()
+        };
+        assert_eq!(entry.path_bytes(), b"old\xff");
+        entry.dst_name = Some("new".into());
+        entry.dst_name_bytes = Some(b"new\xff".to_vec());
+        assert_eq!(entry.path(), "new");
+        assert_eq!(entry.path_bytes(), b"new\xff");
+    }
 }

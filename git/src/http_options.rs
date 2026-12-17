@@ -714,4 +714,40 @@ mod tests {
             pairs(&[("X-All", "all")])
         );
     }
+
+    #[test]
+    fn ssl_verify_and_proxy_are_read_as_upstream_reads_them() {
+        let options = |entries: &[(&str, &str)]| {
+            HttpConfig::from_config(&config(entries)).options_for("https://host/repo")
+        };
+        let checked = options(&[
+            ("http.sslVerify", "true"),
+            ("http.proxy", " http://p:3128 "),
+        ]);
+        assert_eq!(checked.ssl_verify, Some(true));
+        assert_eq!(checked.ssl_verify_invalid, None);
+        assert_eq!(checked.proxy.as_deref(), Some("http://p:3128"));
+        let invalid = options(&[("http.sslVerify", "maybe"), ("http.proxy", " ")]);
+        assert_eq!(invalid.ssl_verify_invalid.as_deref(), Some("maybe"));
+        assert_eq!(invalid.proxy, None);
+    }
+
+    #[test]
+    fn a_host_of_only_wildcards_matches() {
+        assert!(matches("https://*.*", "https://example.com/repo"));
+    }
+
+    /// The `<repo>.git` of the default LFS URL matches a key with it better
+    /// than one with `<repo>`.
+    #[test]
+    fn a_key_with_dot_git_beats_one_without() {
+        let config = config(&[
+            ("lfs.https://host/repo.git.access", "with"),
+            ("lfs.https://host/repo.access", "without"),
+        ]);
+        assert_eq!(
+            config.url_get("lfs", "https://host/repo.git/info/lfs", "access"),
+            Some("with")
+        );
+    }
 }

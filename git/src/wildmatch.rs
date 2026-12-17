@@ -161,6 +161,23 @@ mod tests {
             ("x\\[[:bogus:]]", None),
             ("[a\\b-", None),
             ("\\\\[[:space]]", Some("unclosed character class")),
+            // A `[` without a `:` after it is a literal in a group.
+            ("[a[b]", None),
+            // So is the `[` that ends a range or follows a backslash.
+            ("[a-[:x]", None),
+            ("[a\\[:x]", None),
+            // Each skip goes on from the right place.
+            ("[xy[:]x[:bogus:]", None),
+            (
+                "[ab-x[:bogus:]]",
+                Some("wildmatch: unknown class: \"bogus\""),
+            ),
+            (
+                "[ab\\][:bogus:]]",
+                Some("wildmatch: unknown class: \"bogus\""),
+            ),
+            // A group ends at its `]`.
+            ("[a][:x", None),
         ] {
             assert_eq!(pattern_error(pattern).as_deref(), error, "{pattern}");
         }

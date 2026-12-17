@@ -171,4 +171,29 @@ mod tests {
             "got {err:?}"
         );
     }
+
+    #[test]
+    fn commits_and_changed_paths_follow_the_limits() {
+        let repo = init_repo();
+        commit_file(&repo, "a.txt", b"a");
+        let first = head_oid(&repo);
+        run(repo.path(), &["checkout", "--quiet", "-b", "side"]);
+        commit_file(&repo, "side.txt", b"side");
+        run(repo.path(), &["checkout", "--quiet", "main"]);
+        commit_file(&repo, "b.txt", b"b");
+        let second = head_oid(&repo);
+        let repo = Repo::open(repo.path()).unwrap();
+
+        assert_eq!(
+            commits(&repo, &["HEAD".into()], &[]).unwrap(),
+            [second, first.clone()]
+        );
+        let paths = |limits| changed_paths(&repo, &["HEAD"], &[], &limits).unwrap();
+        assert_eq!(paths(Limits::default()), ["a.txt", "b.txt"]);
+        assert_eq!(paths(Limits::all()), ["a.txt", "b.txt", "side.txt"]);
+        assert_eq!(
+            changed_paths(&repo, &["HEAD"], &[&first], &Limits::default()).unwrap(),
+            ["b.txt"]
+        );
+    }
 }

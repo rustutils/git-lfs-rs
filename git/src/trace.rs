@@ -87,4 +87,22 @@ mod tests {
             assert!(is_on(value), "{value:?}");
         }
     }
+
+    #[test]
+    fn reads_switches_from_the_environment() {
+        if !crate::tests::in_child(module_path!(), "reads_switches_from_the_environment", |c| {
+            c.env("GIT_TRACE", "1")
+                .env("LFS_TEST_OFF", " Off ")
+                .env("LFS_TEST_YES", "yes");
+        }) {
+            return;
+        }
+        assert!(super::enabled());
+        assert!(super::flag("LFS_TEST_YES"));
+        assert!(!super::flag("LFS_TEST_OFF"));
+        assert!(!super::flag("LFS_TEST_UNSET"));
+        assert!(crate::config::env_bool("LFS_TEST_YES", false));
+        assert!(!crate::config::env_bool("LFS_TEST_OFF", true));
+        assert!(crate::config::env_bool("LFS_TEST_UNSET", true));
+    }
 }

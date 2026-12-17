@@ -50,6 +50,13 @@ exclude_re = [
     'replace \+ with \* in bare_ssh_split',
     # Git can't be made to fail to run in a test.
     'match guard .* with true in ls_files',
+    # Only decides whether to log a warning.
+    'replace (!=|&&) with (==|\|\|) in build_aliases',
+    # Takes the same one from every score of hosts that have as many parts.
+    'replace \+ with \* in host_match',
+    # A comment or blank line would only count if it named a directory
+    # relative to the current one.
+    'replace \|\| with && in lfs_alternate_dirs',
 ]
 
 # cargo mutants adds mutants.out to this.

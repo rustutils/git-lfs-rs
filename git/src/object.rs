@@ -72,3 +72,40 @@ pub struct TreeEntry {
 pub fn tree_entry(repo: &Repo, treeish: &OsStr, path: &str) -> Option<TreeEntry> {
     repo.backend().tree_entry(treeish, path).ok().flatten()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::tests::commit_helper::{commit_file, init_repo};
+
+    #[test]
+    fn reads_and_writes_objects_through_the_backend() {
+        let tmp = init_repo();
+        commit_file(&tmp, "a.txt", b"hello");
+        let repo = Repo::open(tmp.path()).unwrap();
+        let id = write(&repo, "blob", b"content").unwrap();
+        assert_eq!(id, "6b584e8ece562ebffc15d38808cd6b98fc3d97ea");
+        assert!(exists(&repo, &id));
+        assert!(!exists(&repo, &"1".repeat(40)));
+        assert_eq!(read(&repo, "blob", &id).unwrap(), b"content");
+        assert!(!uses_sha256(&repo));
+        let entry = tree_entry(&repo, OsStr::new("HEAD"), "a.txt").unwrap();
+        assert_eq!(
+            (entry.mode.as_str(), entry.kind.as_str()),
+            ("100644", "blob")
+        );
+        assert_eq!(read(&repo, "blob", &entry.id).unwrap(), b"hello");
+        assert_eq!(tree_entry(&repo, OsStr::new("HEAD"), "nothing"), None);
+    }
+
+    #[test]
+    fn knows_a_sha256_repository() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        crate::tests::commit_helper::run(
+            tmp.path(),
+            &["init", "--quiet", "--object-format=sha256"],
+        );
+        assert!(uses_sha256(&Repo::open(tmp.path()).unwrap()));
+    }
+}

@@ -96,3 +96,62 @@ fn read_extension(config: &Config, name: &str) -> ExtensionConfig {
         priority,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(entries: &[(&str, &str)]) -> Config {
+        Config::from_entries(
+            entries.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+            [],
+        )
+    }
+
+    #[test]
+    fn lists_extensions_by_priority_then_name() {
+        let config = config(&[
+            ("lfs.extension.zed.clean", "zed-clean %f"),
+            ("lfs.extension.zed.smudge", "zed-smudge %f"),
+            ("lfs.extension.zed.priority", "2"),
+            ("lfs.extension.bar.priority", "-1"),
+            ("lfs.extension.abc.priority", "nonsense"),
+            ("lfs.extension.dotted.name.clean", "x"),
+            ("lfs.extensions", "x"),
+            ("core.editor", "vi"),
+        ]);
+        let listed: Vec<(String, i64)> = list_extensions(&config)
+            .into_iter()
+            .map(|e| (e.name, e.priority))
+            .collect();
+        assert_eq!(
+            listed,
+            [("abc".into(), 0), ("bar".into(), 0), ("zed".into(), 2)]
+        );
+        let zed = read_extension(&config, "zed");
+        assert_eq!(
+            (zed.clean.as_str(), zed.smudge.as_str()),
+            ("zed-clean %f", "zed-smudge %f")
+        );
+        assert_eq!(
+            list_extension_names(&config)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["abc", "bar", "zed"]
+        );
+    }
+
+    #[test]
+    fn finds_the_second_of_two_with_one_priority() {
+        let listed = list_extensions(&config(&[
+            ("lfs.extension.a.priority", "1"),
+            ("lfs.extension.b.priority", "2"),
+            ("lfs.extension.c.priority", "2"),
+        ]));
+        assert_eq!(
+            duplicate_priority(&listed).map(|e| e.name.as_str()),
+            Some("c")
+        );
+        assert!(duplicate_priority(&listed[..2]).is_none());
+    }
+}

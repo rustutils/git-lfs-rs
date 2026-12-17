@@ -827,4 +827,27 @@ mod tests {
         let config = Config::load(repo.path()).unwrap();
         assert_eq!(config.get("lfs.url"), Some("http://real-endpoint"));
     }
+
+    /// A broken `.lfsconfig` is reported, and Git's own config still
+    /// applies without it.
+    #[test]
+    fn a_broken_lfsconfig_is_reported() {
+        let tmp = crate::tests::commit_helper::init_repo();
+        std::fs::write(tmp.path().join(".lfsconfig"), "[lfs\n\turl = x\n").unwrap();
+        let repo = crate::Repo::open(tmp.path()).unwrap();
+        let config = repo.config();
+        assert!(config.lfsconfig_error().is_some());
+        assert!(
+            config
+                .git_entries()
+                .any(|(k, v)| (k, v) == ("user.name", "test"))
+        );
+
+        std::fs::write(tmp.path().join(".lfsconfig"), "[lfs]\n\turl = https://x\n").unwrap();
+        let repo = crate::Repo::open(tmp.path()).unwrap();
+        let config = repo.config();
+        assert!(config.lfsconfig_error().is_none());
+        assert_eq!(config.get("lfs.url"), Some("https://x"));
+        assert!(!config.git_entries().any(|(k, _)| k == "lfs.url"));
+    }
 }

@@ -613,4 +613,28 @@ mod tests {
         let refs: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).into();
         assert_eq!(list(&refs), r#""a", "b", "c" and 2 more"#);
     }
+
+    #[test]
+    fn three_refs_are_listed_whole() {
+        let refs = |n: usize| (0..n).map(|i| format!("r{i}")).collect::<Vec<_>>();
+        assert_eq!(list(&refs(3)), r#""r0", "r1", "r2""#);
+        assert_eq!(list(&refs(4)), r#""r0", "r1", "r2" and 1 more"#);
+    }
+
+    #[test]
+    fn a_command_of_the_longest_length_is_kept_whole() {
+        let program = "g".repeat(MAX_COMMAND);
+        assert_eq!(GitCommand::of(&Command::new(&program)).to_string(), program);
+    }
+
+    #[test]
+    fn says_what_is_unsupported_and_what_was_done_to_a_file() {
+        assert_eq!(Unsupported::SparseCheckout.to_string(), "a sparse checkout");
+        let err = FileError::new(
+            FileAction::ReadDir,
+            "/some/dir",
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        assert_eq!(err.to_string(), "listing directory /some/dir");
+    }
 }

@@ -103,7 +103,7 @@ pub(crate) mod tests {
             drain.finish()
         });
         assert!(stderr.starts_with("first\n"), "{:?}", &stderr[..20]);
-        assert_eq!(stderr.len(), KEPT);
+        assert_eq!(stderr.len(), 64 * 1024);
     }
 
     #[test]

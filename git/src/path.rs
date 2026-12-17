@@ -182,6 +182,7 @@ mod tests {
             ("../a/./b", "../a/b"),
             ("a/../../b", "../b"),
             (".git/.", ".git"),
+            ("./a", "a"),
         ] {
             assert_eq!(clean(Path::new(path)), Path::new(want), "{path}");
         }
@@ -261,6 +262,7 @@ mod tests {
         assert_eq!(unquote(r#""a\\b""#).unwrap(), b"a\\b");
         assert_eq!(unquote(r#""a\"b""#).unwrap(), b"a\"b");
         assert_eq!(unquote(r#""l1\nl2\tx\r""#).unwrap(), b"l1\nl2\tx\r");
+        assert_eq!(unquote(r#""\a\b\f\v""#).unwrap(), b"\x07\x08\x0c\x0b");
         assert_eq!(unquote(r#""caf\303\251""#).unwrap(), "café".as_bytes());
         assert_eq!(unquote(r#""\xffb""#).unwrap(), b"\xffb");
         assert_eq!(unquote(r#""é\U0001F600""#).unwrap(), "é😀".as_bytes());
@@ -339,5 +341,56 @@ mod tests {
         std::fs::create_dir_all(&main_lfs).unwrap();
         let canon = |p: PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::new());
         assert_eq!(canon(main_lfs), canon(wt_lfs));
+    }
+
+    #[test]
+    fn empty_tree_is_the_hash_of_nothing() {
+        let tmp = init_repo();
+        assert_eq!(
+            empty_tree(&crate::Repo::open(tmp.path()).unwrap()).unwrap(),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        );
+    }
+
+    /// Alternates come from the environment, then the file, and one named
+    /// twice is listed once.
+    #[test]
+    fn lfs_alternate_dirs_come_from_the_environment_and_the_file() {
+        if !crate::tests::in_child(
+            module_path!(),
+            "lfs_alternate_dirs_come_from_the_environment_and_the_file",
+            |c| {
+                let from_env = init_repo();
+                let from_file = init_repo();
+                for source in [&from_env, &from_file] {
+                    std::fs::create_dir_all(source.path().join(".git/lfs/objects")).unwrap();
+                }
+                let target = init_repo();
+                let objects = from_file.path().join(".git/objects");
+                std::fs::write(
+                    target.path().join(".git/objects/info/alternates"),
+                    format!("{0}\n{0}\n", objects.display()),
+                )
+                .unwrap();
+                let env_objects = from_env.path().join(".git/objects");
+                let env = std::env::join_paths([Path::new(""), &env_objects]).unwrap();
+                c.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", env)
+                    .env("FROM_ENV", from_env.path())
+                    .env("FROM_FILE", from_file.path())
+                    .env("TARGET", target.path());
+                (from_env, from_file, target)
+            },
+        ) {
+            return;
+        }
+        let var = |name| PathBuf::from(std::env::var_os(name).unwrap());
+        let dirs = lfs_alternate_dirs(&crate::Repo::open(&var("TARGET")).unwrap()).unwrap();
+        assert_eq!(
+            dirs,
+            [
+                var("FROM_ENV").join(".git/lfs/objects"),
+                var("FROM_FILE").join(".git/lfs/objects")
+            ]
+        );
     }
 }
