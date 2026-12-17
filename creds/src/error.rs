@@ -110,4 +110,30 @@ mod tests {
         );
         assert_eq!(err.failure().to_string(), "exited with code 255: denied");
     }
+
+    #[test]
+    fn command_is_the_shell_line() {
+        let err = CommandError::new(
+            "git",
+            &["credential", "fill"],
+            CommandFailure::Spawn(std::io::ErrorKind::NotFound.into()),
+        );
+        assert_eq!(err.command(), "git credential fill");
+    }
+
+    #[test]
+    fn one_line_joins_the_sources() {
+        let err = CommandError::new(
+            "git",
+            &["credential", "fill"],
+            CommandFailure::Exited {
+                code: Some(1),
+                stderr: "no".into(),
+            },
+        );
+        assert_eq!(
+            one_line(&err),
+            "running git credential fill: exited with code 1: no"
+        );
+    }
 }

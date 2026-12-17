@@ -3,5 +3,17 @@
 # Run the tests behind features too, such as the pointer crate's serde.
 additional_cargo_args = ["--all-features"]
 
-# The nibbles in an OID's byte don't overlap, so this mutant is equivalent.
-exclude_re = ['replace \| with \^ in Oid::from_hex']
+exclude_re = [
+    # The nibbles in an OID's byte don't overlap, so `^` gives the same byte.
+    'replace \| with \^ in Oid::from_hex',
+    # These only change trace lines, which the CLI tests check.
+    'replace trace_\w+ with \(\)',
+    'ErrorKind::NotFound .* in AskpassHelper::spawn',
+    'replace == with != in AskpassHelper::spawn',
+    # Reads HOME, which the CLI tests set, and `_netrc` only counts on Windows.
+    'NetrcCredentialHelper::from_default_location',
+    # A zero `expires_in` is filtered out before this comparison.
+    'replace > with >= in compute_expires_at',
+    # Only differs at the exact instant, which a test can't pin down.
+    'replace < with <= in is_expired_within',
+]

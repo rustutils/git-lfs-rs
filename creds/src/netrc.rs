@@ -456,4 +456,33 @@ mod tests {
             assert_eq!(strip_port(host), stripped, "{host}");
         }
     }
+
+    #[test]
+    fn from_path_reads_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("netrc");
+        assert!(NetrcCredentialHelper::from_path(&path).is_none());
+        std::fs::write(&path, "machine h login u password p\n").unwrap();
+        let h = NetrcCredentialHelper::from_path(&path).unwrap();
+        let q = Query::new("https", "h", "");
+        assert_eq!(h.fill(&q).unwrap(), Some(Credentials::new("u", "p")));
+    }
+
+    #[test]
+    fn approve_and_reject_ignore_another_password() {
+        let h = NetrcCredentialHelper::from_contents("machine h login u password p\n");
+        let q = Query::new("https", "h", "");
+        let other = Credentials::new("u", "other");
+        assert_eq!(h.approve(&q, &other).unwrap(), HelperOutcome::Continue);
+        assert_eq!(h.reject(&q, &other).unwrap(), HelperOutcome::Continue);
+        assert!(h.fill(&q).unwrap().is_some());
+    }
+
+    #[test]
+    fn macdef_name_is_not_a_keyword() {
+        let h =
+            NetrcCredentialHelper::from_contents("machine h login u password p\nmacdef password\n");
+        let q = Query::new("https", "h", "");
+        assert_eq!(h.fill(&q).unwrap(), Some(Credentials::new("u", "p")));
+    }
 }

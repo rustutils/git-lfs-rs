@@ -11,7 +11,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use git_lfs_creds::{CommandFailure, Credentials, GitCredentialHelper, Helper, HelperError, Query};
+use git_lfs_creds::{
+    CommandFailure, Credentials, FillContext, GitCredentialHelper, Helper, HelperError, Query,
+};
 use tempfile::TempDir;
 
 /// Write a script that runs `body` to `dir/git`, and return its path
@@ -126,4 +128,46 @@ fn nonzero_exit_other_than_128_is_an_error() {
     let git = install_fake_git(tmp.path(), "#!/bin/sh\ncat > /dev/null\nexit 1\n");
     let h = GitCredentialHelper::new().with_program(git);
     assert!(with_etxtbsy_retry(|| h.fill(&q())).is_err());
+}
+
+#[test]
+fn fill_with_context_sends_the_username() {
+    let tmp = TempDir::new().unwrap();
+    let input_log = tmp.path().join("input").to_string_lossy().into_owned();
+    let git = install_fake_git(
+        tmp.path(),
+        &format!("#!/bin/sh\ncat > {input_log}\nprintf 'username=bob\\npassword=p\\n'\n"),
+    );
+    let h = GitCredentialHelper::new().with_program(git);
+    let mut ctx = FillContext::default();
+    ctx.username = Some("bob".into());
+    assert_eq!(
+        with_etxtbsy_retry(|| h.fill_with_context(&q(), &ctx)).unwrap(),
+        Some(Credentials::new("bob", "p")),
+    );
+    let captured = fs::read_to_string(&input_log).unwrap();
+    assert!(captured.contains("username=bob\n"), "{captured}");
+}
+
+#[test]
+fn carriage_return_is_sent_only_without_protection() {
+    let tmp = TempDir::new().unwrap();
+    let git = install_fake_git(
+        tmp.path(),
+        "#!/bin/sh\ncat > /dev/null\nprintf 'username=u\\npassword=p\\n'\n",
+    );
+    let q = Query::new("https", "git.example.com", "repo\r");
+    let protected = GitCredentialHelper::new().with_program(git.clone());
+    assert!(matches!(
+        protected.fill(&q),
+        Err(HelperError::InvalidValue { .. })
+    ));
+    let unprotected = GitCredentialHelper::new()
+        .with_program(git)
+        .with_protect_protocol(false);
+    assert!(
+        with_etxtbsy_retry(|| unprotected.fill(&q))
+            .unwrap()
+            .is_some()
+    );
 }

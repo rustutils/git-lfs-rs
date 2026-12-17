@@ -221,10 +221,7 @@ impl SshProgram {
             Self::Shell(command) => first_word(command),
         };
         let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
-        let stem = match base.rsplit_once('.') {
-            Some((stem, _)) if !stem.is_empty() => stem,
-            _ => base,
-        };
+        let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
         if stem.eq_ignore_ascii_case("plink") {
             SshVariant::Putty
         } else if stem.eq_ignore_ascii_case("tortoiseplink") {
@@ -1124,5 +1121,30 @@ mod tests {
             SshVariant::Putty.host_args(Some("22"), "git@h"),
             ["-P", "22", "git@h"]
         );
+    }
+
+    #[test]
+    fn has_authorization_ignores_case() {
+        let auth = |key: &str| SshAuth {
+            href: String::new(),
+            header: HashMap::from([(key.to_owned(), "x".to_owned())]),
+            expires_at: None,
+        };
+        assert!(auth("authorization").has_authorization());
+        assert!(auth("Authorization").has_authorization());
+        assert!(!auth("X-Other").has_authorization());
+    }
+
+    #[test]
+    fn variants_from_config() {
+        assert_eq!(
+            SshVariant::from_config("tortoiseplink"),
+            Some(SshVariant::Tortoise)
+        );
+        assert_eq!(SshVariant::Tortoise.leading_args(), ["-batch"]);
+        assert!(SshVariant::Putty.leading_args().is_empty());
+        assert!(SshVariant::Ssh.supports_multiplex());
+        assert!(!SshVariant::Putty.supports_multiplex());
+        assert!(!SshVariant::Simple.supports_multiplex());
     }
 }

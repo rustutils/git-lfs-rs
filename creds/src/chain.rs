@@ -278,4 +278,10 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), ["approve", "fill"]);
         assert_eq!(*after.lock().unwrap(), ["fill"]);
     }
+
+    #[test]
+    fn is_empty_without_helpers() {
+        assert!(HelperChain::new(Vec::new()).is_empty());
+        assert!(!HelperChain::new(vec![Box::new(StaticHelper::default())]).is_empty());
+    }
 }

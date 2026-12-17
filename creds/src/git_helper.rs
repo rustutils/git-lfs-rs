@@ -433,4 +433,15 @@ mod tests {
             "protocol=cert\nhost=\npath=/home/me/client.key\nusername=\n\n"
         );
     }
+
+    #[test]
+    fn parse_response_reads_authtype_and_state() {
+        let out = "username=u\npassword=p\nauthtype=Bearer\ncredential=token\nstate[]=a\nstate[]=b\ncontinue=1\n";
+        let creds = parse_response(out).unwrap();
+        assert_eq!(creds.authtype.as_deref(), Some("Bearer"));
+        assert_eq!(creds.credential.as_deref(), Some("token"));
+        assert_eq!((creds.username.as_str(), creds.password.as_str()), ("", ""));
+        assert_eq!(creds.state, ["a", "b"]);
+        assert!(creds.multistage);
+    }
 }
