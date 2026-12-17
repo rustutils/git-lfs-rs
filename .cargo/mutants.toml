@@ -6,6 +6,8 @@ additional_cargo_args = ["--all-features"]
 exclude_re = [
     # The nibbles in an OID's byte don't overlap, so `^` gives the same byte.
     'replace \| with \^ in Oid::from_hex',
+    # The same for the read bits shifted onto the execute bits.
+    'replace \| with \^ in ModePolicy::dir_mode',
     # These only change trace lines, which the CLI tests check.
     'replace trace_\w+ with \(\)',
     'ErrorKind::NotFound .* in AskpassHelper::spawn',
@@ -16,4 +18,13 @@ exclude_re = [
     'replace > with >= in compute_expires_at',
     # Only differs at the exact instant, which a test can't pin down.
     'replace < with <= in is_expired_within',
+    'replace > with >= in Store::cleanup_tmp_dir',
+    'replace < with <= in Store::cleanup_tmp_dir',
+    # Handle another process moving the partial download between the open
+    # and the lock, which a test can't time.
+    'match guard .* in Store::try_lock_partial',
+    'replace == with != in Store::try_lock_partial',
 ]
+
+# cargo mutants adds mutants.out to this.
+output = "target"

@@ -120,27 +120,27 @@ impl ModePolicy {
 /// so the umask isn't touched again while other threads create files. A
 /// program that changes its umask after opening a store doesn't change
 /// the store's.
-#[cfg(unix)]
 fn process_umask() -> u32 {
-    static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *UMASK.get_or_init(|| {
+    #[cfg(not(unix))]
+    return 0o022;
+
+    #[cfg(unix)]
+    {
         use rustix::fs::Mode;
         use rustix::process::umask;
 
-        // The umask is briefly 0o022, which only matters to a thread
-        // creating a file at that moment.
-        let previous = umask(Mode::from_bits_truncate(0o022));
-        umask(previous);
-        // The bits are a u16 on some platforms, such as macOS.
-        #[allow(clippy::useless_conversion)]
-        let bits = u32::from(previous.bits());
-        bits & 0o777
-    })
-}
-
-#[cfg(not(unix))]
-fn process_umask() -> u32 {
-    0o022
+        static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *UMASK.get_or_init(|| {
+            // The umask is briefly 0o022, which only matters to a thread
+            // creating a file at that moment.
+            let previous = umask(Mode::from_bits_truncate(0o022));
+            umask(previous);
+            // The bits are a u16 on some platforms, such as macOS.
+            #[allow(clippy::useless_conversion)]
+            let bits = u32::from(previous.bits());
+            bits & 0o777
+        })
+    }
 }
 
 /// Why a store operation failed.
@@ -940,8 +940,9 @@ mod tests {
                 assert_eq!(expected, wrong);
                 assert_eq!(actual, abc_oid());
             }
-            other => panic!("expected HashMismatch, got {other:?}"),
+            ref other => panic!("expected HashMismatch, got {other:?}"),
         }
+        assert!(!err.is_not_found());
         // Neither the wrong OID nor the actual OID should be present:
         // a failed verify must not leak a half-committed file.
         assert!(!store.contains(wrong));
@@ -962,6 +963,11 @@ mod tests {
             .unwrap();
         let err = store.open(oid).unwrap_err();
         assert!(err.is_not_found(), "{err}");
+        let path = store.object_path(oid);
+        assert_eq!(
+            err.file_error().unwrap().to_string(),
+            format!("opening file at {}", path.display())
+        );
     }
 
     #[test]
@@ -1234,6 +1240,7 @@ mod tests {
 
         let (_tmp, store) = fixture();
         let oid: Oid = ABC_OID_HEX.parse().unwrap();
+        assert!(store.incomplete_path(oid).starts_with(store.root()));
         let partial = store.try_lock_partial(oid).unwrap().unwrap();
         assert!(store.try_lock_partial(oid).unwrap().is_none());
 
@@ -1243,5 +1250,117 @@ mod tests {
         let next = store.try_lock_partial(oid).unwrap().unwrap();
         assert_eq!(next.file().metadata().unwrap().len(), 0);
         assert_eq!(std::fs::read(store.object_path(oid)).unwrap(), b"abc");
+    }
+
+    /// The mask is the umask the process runs with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mode_policy_uses_the_process_umask() {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let umask = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Umask:"))
+            .unwrap();
+        let umask = u32::from_str_radix(umask.trim(), 8).unwrap();
+        assert_eq!(ModePolicy::from_umask().mask, umask);
+    }
+
+    /// Inserting an object that's already stored leaves the file alone, as
+    /// it may be a hardlink into a reference.
+    #[cfg(unix)]
+    #[test]
+    fn insert_keeps_an_existing_object_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (_tmp, store) = fixture();
+        let (oid, _) = store.insert(&mut b"abc".as_slice()).unwrap();
+        let inode = |store: &Store| std::fs::metadata(store.object_path(oid)).unwrap().ino();
+        let before = inode(&store);
+        store.insert(&mut b"abc".as_slice()).unwrap();
+        assert_eq!(inode(&store), before);
+    }
+
+    /// A local object of the wrong size doesn't count, and is replaced
+    /// from a reference that has the right one.
+    #[test]
+    fn contains_with_size_replaces_a_wrong_local_copy() {
+        let (_tmp, _source, shared, oid) = shared_fixture();
+        let local = shared.object_path(oid);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, b"abcd").unwrap();
+        assert!(!Store::new(shared.root()).contains_with_size(oid, 3));
+
+        assert!(shared.contains_with_size(oid, 3));
+        assert_eq!(std::fs::read(&local).unwrap(), b"abc");
+    }
+
+    /// Only a missing object is taken from a reference. One that's there
+    /// but can't be read is an error.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_object_is_not_replaced_from_a_reference() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let (_tmp, _source, shared, oid) = shared_fixture();
+        let local = shared.object_path(oid);
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, b"abc").unwrap();
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = shared.open(oid).unwrap_err();
+        let kind = err.file_error().unwrap().io_error().kind();
+        assert_eq!(kind, io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    /// Cleanup deletes temporary files of stored objects, and files older
+    /// than an hour unless their subdirectory changed recently.
+    #[test]
+    fn cleanup_deletes_stored_and_old_files() {
+        let (_tmp, store) = fixture();
+        let (stored, _) = store.insert(&mut b"abc".as_slice()).unwrap();
+        let tmp = store.tmp_dir();
+        let old = SystemTime::now() - Duration::from_secs(2 * 3600);
+        let age = |path: &Path| File::open(path).unwrap().set_modified(old).unwrap();
+        let write = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        };
+
+        let of_stored = tmp.join(format!("{stored}-1"));
+        let of_missing = tmp.join(format!("{}-1", "0".repeat(64)));
+        let old_top = tmp.join("old");
+        let new_top = tmp.join("new");
+        let in_recent_dir = tmp.join("recent/old");
+        let in_old_dir = tmp.join("stale/old");
+        for path in [
+            &of_stored,
+            &of_missing,
+            &old_top,
+            &new_top,
+            &in_recent_dir,
+            &in_old_dir,
+        ] {
+            write(path);
+        }
+        for path in [&old_top, &in_recent_dir, &in_old_dir] {
+            age(path);
+        }
+        age(&tmp.join("stale"));
+
+        store.cleanup_tmp_objects();
+
+        for (path, kept) in [
+            (&of_stored, false),
+            (&of_missing, true),
+            (&old_top, false),
+            (&new_top, true),
+            (&in_recent_dir, true),
+            (&in_old_dir, false),
+        ] {
+            assert_eq!(path.exists(), kept, "{}", path.display());
+        }
     }
 }
