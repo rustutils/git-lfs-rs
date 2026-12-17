@@ -43,12 +43,6 @@ use crate::{Config, FileAction, FileError, Repo};
 pub struct AttrSet {
     search: Search,
     collection: MetadataCollection,
-    /// Attribute keys each macro expands to, by macro name.
-    ///
-    /// `gix-attributes` does not expand `!<macro>`, so
-    /// [`Self::intake_buffer`] uses this to expand it before the buffer is
-    /// handed over.
-    macros: HashMap<String, Vec<String>>,
 }
 
 impl AttrSet {
@@ -65,30 +59,14 @@ impl AttrSet {
                 true,
             )
             .expect("patterns without a root always load");
-        let mut macros = HashMap::new();
-        macros.insert(
-            "binary".to_owned(),
-            vec!["diff".into(), "merge".into(), "text".into()],
-        );
-        Self {
-            search,
-            collection,
-            macros,
-        }
+        Self { search, collection }
     }
 
     /// Build a set from one buffer in `.gitattributes` format.
     pub fn from_buffer(bytes: &[u8]) -> Self {
         let mut me = Self::empty();
-        let rewritten = me.intake_buffer(bytes);
         me.search
-            .add_patterns_buffer(
-                &rewritten,
-                "<memory>".into(),
-                None,
-                &mut me.collection,
-                true,
-            )
+            .add_patterns_buffer(bytes, "<memory>".into(), None, &mut me.collection, true)
             .expect("patterns without a root always load");
         me
     }
@@ -108,10 +86,9 @@ impl AttrSet {
         } else {
             virtual_root.join(dir).join(".gitattributes")
         };
-        let rewritten = self.intake_buffer(bytes);
         self.search
             .add_patterns_buffer(
-                &rewritten,
+                bytes,
                 source,
                 Some(&virtual_root),
                 &mut self.collection,
@@ -127,17 +104,6 @@ impl AttrSet {
     /// [module docs](self) for precedence.
     pub fn from_workdir(repo: &Repo, repo_root: &Path) -> Result<Self, FileError> {
         let mut me = Self::empty();
-
-        // Read first, so its macros are known to every `.gitattributes`,
-        // but added last.
-        let info = info_attributes_path(repo, repo_root);
-        let info_patterns = match fs::read(&info) {
-            Ok(bytes) if patterns_parse(&bytes, info.display()) => Some(me.intake_buffer(&bytes)),
-            Ok(_) => None,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(FileError::new(FileAction::Read, info, e)),
-        };
-
         let mut found = Vec::new();
         walk_for_gitattributes(repo_root, &mut found)?;
         // gix-attributes searches pattern lists last to first, so adding
@@ -148,13 +114,12 @@ impl AttrSet {
             if !patterns_parse(&bytes, path.display()) {
                 continue;
             }
-            let rewritten = me.intake_buffer(&bytes);
             // gix-glob strips `repo_root` from the file's parent to get the
             // directory its patterns are relative to, such as `sub/` for
             // `sub/.gitattributes`.
             me.search
                 .add_patterns_buffer(
-                    &rewritten,
+                    &bytes,
                     path.clone(),
                     Some(repo_root),
                     &mut me.collection,
@@ -164,78 +129,20 @@ impl AttrSet {
         }
 
         // Added last, so it wins over every `.gitattributes`, as in Git.
-        if let Some(rewritten) = info_patterns {
-            me.search
-                .add_patterns_buffer(&rewritten, info, None, &mut me.collection, true)
-                .expect("patterns without a root always load");
+        // Macros resolve when a path is looked up, so the ones it declares
+        // still apply to every `.gitattributes`.
+        let info = info_attributes_path(repo, repo_root);
+        match fs::read(&info) {
+            Ok(bytes) if patterns_parse(&bytes, info.display()) => {
+                me.search
+                    .add_patterns_buffer(&bytes, info, None, &mut me.collection, true)
+                    .expect("patterns without a root always load");
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(FileError::new(FileAction::Read, info, e)),
         }
         Ok(me)
-    }
-
-    /// Record the macros declared in `bytes` and expand `!<macro>` tokens.
-    ///
-    /// Returns a copy of `bytes` where each `!<macro>` on a pattern line is
-    /// replaced with `!attr1 !attr2 ...` for the macro's attributes.
-    /// `gix-attributes` does not expand macro negations itself, so without
-    /// this `b.dat !lfs` would leave `filter=lfs` in place.
-    /// Lines are processed in order, so a macro must be declared before it
-    /// is negated, as in upstream's `MacroProcessor`.
-    fn intake_buffer(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let Ok(s) = std::str::from_utf8(bytes) else {
-            // Pass non-UTF-8 input through unchanged, without expanding
-            // negations, rather than risk corrupting it.
-            return bytes.to_vec();
-        };
-        let mut out = Vec::with_capacity(bytes.len());
-        for line in s.split('\n') {
-            match AttrLine::parse(line) {
-                // A line that says nothing, or a macro, which is passed
-                // through so gix-attributes knows it too.
-                None => out.extend_from_slice(line.as_bytes()),
-                Some(AttrLine::Macro { name, attrs }) => {
-                    let attrs: Vec<String> = attrs
-                        .split_whitespace()
-                        .map(|t| {
-                            // Negation only needs the bare key.
-                            let key = t.trim_start_matches(['-', '!']);
-                            key.split_once('=')
-                                .map(|(k, _)| k)
-                                .unwrap_or(key)
-                                .to_string()
-                        })
-                        .filter(|k| !k.is_empty())
-                        .collect();
-                    if !name.is_empty() && !attrs.is_empty() {
-                        self.macros.insert(name.to_string(), attrs);
-                    }
-                    out.extend_from_slice(line.as_bytes());
-                }
-                // The literal `!<macro>` token is dropped after expansion.
-                // If it were kept, gix-attributes would expand the macro
-                // again at lookup time and undo the expanded `!filter`.
-                // The cost is that the macro's own name stays set on the
-                // negated path, which nothing here queries.
-                Some(AttrLine::Pattern { raw, attrs, .. }) => {
-                    out.extend_from_slice(raw.as_bytes());
-                    for tok in attrs.split_whitespace() {
-                        if let Some(name) = tok.strip_prefix('!')
-                            && let Some(macro_attrs) = self.macros.get(name)
-                        {
-                            for k in macro_attrs {
-                                out.push(b' ');
-                                out.push(b'!');
-                                out.extend_from_slice(k.as_bytes());
-                            }
-                            continue;
-                        }
-                        out.push(b' ');
-                        out.extend_from_slice(tok.as_bytes());
-                    }
-                }
-            }
-            out.push(b'\n');
-        }
-        out
     }
 
     /// Return the value of `attr` for `path`.
@@ -1274,5 +1181,285 @@ mod tests {
 
         let s = AttrSet::from_workdir(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
         assert!(!s.is_lfs_tracked("a.bin"));
+    }
+
+    /// The value `git check-attr` gives `attr` for `path`, in the form
+    /// [`AttrSet::value`] gives it.
+    fn check_attr(dir: &Path, path: &str, attr: &str) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(["check-attr", attr, "--", path])
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out = String::from_utf8(out.stdout).unwrap();
+        match out.trim_end().rsplit(": ").next().unwrap() {
+            "unspecified" | "unset" => None,
+            "set" => Some("true".into()),
+            v => Some(v.into()),
+        }
+    }
+
+    /// Macros, negated macros, the built-in `binary` macro, and macros
+    /// declared in `info/attributes` resolve as in Git, read from the
+    /// working tree or added one buffer at a time.
+    #[test]
+    fn attributes_resolve_as_git_resolves_them() {
+        let tmp = crate::tests::commit_helper::init_repo();
+        let dir = tmp.path();
+        let info: &[u8] = b"[attr]big filter=lfs diff=lfs\n*.info lockable\n";
+        let root: &[u8] = b"[attr]lfs filter=lfs diff=lfs merge=lfs -text\n\
+            [attr]huge lfs lockable\n\
+            *.dat lfs\nb.dat !lfs\nc.dat !lfs\nc.dat filter=lfs\n\
+            *.h huge\nx.h !huge\n*.big big\n\
+            \"q q.dat\" lfs\n\"q q.dat\" !lfs\n\
+            *.raw text diff\n*.raw binary\ny.raw !binary\n";
+        let sub: &[u8] = b"*.big !big\n*.dat !lfs\nkeep.dat filter=x\n";
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join(".git/info/attributes"), info).unwrap();
+        std::fs::write(dir.join(".gitattributes"), root).unwrap();
+        std::fs::write(dir.join("sub/.gitattributes"), sub).unwrap();
+
+        let from_workdir = AttrSet::from_workdir(&Repo::open(dir).unwrap(), dir).unwrap();
+        let mut from_buffers = AttrSet::empty();
+        from_buffers.add_buffer_at(root, "");
+        from_buffers.add_buffer_at(sub, "sub");
+        from_buffers.add_buffer_at(info, "");
+
+        let paths = [
+            "a.dat",
+            "b.dat",
+            "c.dat",
+            "a.h",
+            "x.h",
+            "a.big",
+            "sub/a.big",
+            "sub/a.dat",
+            "sub/keep.dat",
+            "q q.dat",
+            "a.raw",
+            "y.raw",
+            "a.info",
+        ];
+        let mut wrong = Vec::new();
+        for path in paths {
+            for attr in ["filter", "diff", "merge", "text", "lockable"] {
+                let git = check_attr(dir, path, attr);
+                for (how, set) in [("workdir", &from_workdir), ("buffers", &from_buffers)] {
+                    let ours = set.value(path, attr);
+                    if ours != git {
+                        wrong.push(format!("{how}: {path} {attr}: {ours:?}, Git {git:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // The comparison isn't vacuous.
+        assert_eq!(
+            check_attr(dir, "sub/keep.dat", "filter").as_deref(),
+            Some("x")
+        );
+        assert_eq!(check_attr(dir, "a.h", "lockable").as_deref(), Some("true"));
+    }
+
+    /// As upstream, a file with a pattern that doesn't parse is ignored as a
+    /// whole, whether it's a `.gitattributes` or `info/attributes`.
+    #[test]
+    fn a_file_with_a_bad_pattern_is_ignored() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        std::fs::write(
+            dir.join("sub/.gitattributes"),
+            "a[[:x lockable\n*.bin -filter\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".git/info/attributes"),
+            "a[[:x lockable\n*.dat filter=lfs\n",
+        )
+        .unwrap();
+        let repo = Repo::open(dir).unwrap();
+
+        let set = AttrSet::from_workdir(&repo, dir).unwrap();
+        assert!(set.is_lfs_tracked("sub/a.bin"));
+        assert!(!set.is_lfs_tracked("a.dat"));
+        let listing = list_lfs_patterns(&repo, dir).unwrap();
+        let patterns: Vec<&str> = listing
+            .patterns
+            .iter()
+            .map(|p| p.pattern.as_str())
+            .collect();
+        assert_eq!(patterns, ["*.bin"]);
+    }
+
+    #[test]
+    fn an_unreadable_info_attributes_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".git/info/attributes")).unwrap();
+        let repo = Repo::open(tmp.path()).unwrap();
+        let err = AttrSet::from_workdir(&repo, tmp.path()).err().unwrap();
+        assert_eq!(err.path(), tmp.path().join(".git/info/attributes"));
+    }
+
+    #[test]
+    fn only_files_named_gitattributes_are_read() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        std::fs::write(tmp.path().join("notes.txt"), "*.bin filter=lfs\n").unwrap();
+        let repo = Repo::open(tmp.path()).unwrap();
+        let set = AttrSet::from_workdir(&repo, tmp.path()).unwrap();
+        assert!(!set.is_lfs_tracked("a.bin"));
+        assert!(
+            list_lfs_patterns(&repo, tmp.path())
+                .unwrap()
+                .patterns
+                .is_empty()
+        );
+    }
+
+    /// A directory that can't be read is skipped, as Git does.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("locked")).unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        std::fs::write(dir.join("locked/.gitattributes"), "*.bin -filter\n").unwrap();
+        let locked = dir.join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway.
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let set = AttrSet::from_workdir(&Repo::open(dir).unwrap(), dir);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert!(set.unwrap().is_lfs_tracked("locked/a.bin"));
+        }
+    }
+
+    /// A quoted pattern on a line that isn't UTF-8 keeps its decoded bytes,
+    /// rather than the first word of the line.
+    #[test]
+    fn a_quoted_pattern_on_a_line_that_is_not_utf8_keeps_its_bytes() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join(".gitattributes"),
+            b"\"a b.dat\" filter=lfs x=\xff\n",
+        )
+        .unwrap();
+        let listing = list_lfs_patterns(&Repo::open(tmp.path()).unwrap(), tmp.path()).unwrap();
+        assert_eq!(listing.patterns[0].pattern_bytes, b"a b.dat");
+    }
+
+    #[test]
+    fn path_patterns_match_files_in_matching_directories() {
+        let set = PathPatterns::new(["sub", "a/*.bin"], false);
+        for path in ["sub", "top/sub/a.bin", "a/x.bin", "a/x.bin/y"] {
+            assert!(set.is_match_or_in_dir(path), "{path}");
+        }
+        for path in ["subway/a.bin", "a/b/c.bin", "x"] {
+            assert!(!set.is_match_or_in_dir(path), "{path}");
+        }
+    }
+
+    /// The global attributes file is `core.attributesfile`, or else
+    /// `$XDG_CONFIG_HOME/git/attributes`, with `$HOME/.config` for an unset
+    /// or empty `XDG_CONFIG_HOME`.
+    #[test]
+    fn finds_the_global_attributes_as_git_does() {
+        let test = "finds_the_global_attributes_as_git_does";
+        if !crate::tests::in_child(module_path!(), test, |c| {
+            let tmp = crate::tests::commit_helper::init_repo();
+            let home = TempDir::new().unwrap();
+            c.env("ROOT", tmp.path())
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", "");
+            (tmp, home)
+        }) {
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("ROOT").unwrap());
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let global = || read_global_attributes(Repo::open(&root).unwrap().config());
+        let config = |args: &[&str]| crate::tests::commit_helper::run(&root, args);
+
+        let dot_config = home.join(".config/git/attributes");
+        std::fs::create_dir_all(dot_config.parent().unwrap()).unwrap();
+        std::fs::write(&dot_config, "*.home filter=lfs\n").unwrap();
+        let expected = Some((
+            dot_config.display().to_string(),
+            b"*.home filter=lfs\n".to_vec(),
+        ));
+        assert_eq!(global(), expected);
+        config(&["config", "core.attributesfile", ""]);
+        assert_eq!(global(), expected);
+
+        std::fs::write(home.join("mine"), "*.mine filter=lfs\n").unwrap();
+        config(&["config", "core.attributesfile", "~/mine"]);
+        assert_eq!(
+            global(),
+            Some(("~/mine".into(), b"*.mine filter=lfs\n".to_vec()))
+        );
+
+        config(&["config", "--unset", "core.attributesfile"]);
+        let xdg = home.join("xdg");
+        std::fs::create_dir_all(xdg.join("git")).unwrap();
+        std::fs::write(xdg.join("git/attributes"), "*.xdg filter=lfs\n").unwrap();
+        // SAFETY: the test runs alone in its own process.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+        assert_eq!(global().unwrap().1, b"*.xdg filter=lfs\n");
+    }
+
+    /// Without Git to ask, the system attributes file is
+    /// `$PREFIX/etc/gitattributes`. It's read before the global file, so its
+    /// macros apply there.
+    #[cfg(feature = "gitoxide")]
+    #[test]
+    fn lists_the_system_and_global_attributes() {
+        let test = "lists_the_system_and_global_attributes";
+        if !crate::tests::in_child(module_path!(), test, |c| {
+            let tmp = crate::tests::commit_helper::init_repo();
+            let home = TempDir::new().unwrap();
+            let etc = home.path().join("prefix/etc");
+            std::fs::create_dir_all(&etc).unwrap();
+            std::fs::write(
+                etc.join("gitattributes"),
+                "[attr]sys filter=lfs\n*.sys sys\n",
+            )
+            .unwrap();
+            std::fs::write(home.path().join(".gitattributes"), "*.glob sys\n").unwrap();
+            crate::tests::commit_helper::run(
+                tmp.path(),
+                &["config", "core.attributesfile", "~/.gitattributes"],
+            );
+            c.env("ROOT", tmp.path())
+                .env("HOME", home.path())
+                .env("PREFIX", home.path().join("prefix"))
+                .env("GIT_LFS_BACKEND", "gitoxide-only");
+            (tmp, home)
+        }) {
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("ROOT").unwrap());
+        let prefix = PathBuf::from(std::env::var_os("PREFIX").unwrap());
+        let listing = list_lfs_patterns(&Repo::open(&root).unwrap(), &root).unwrap();
+        let listed: Vec<(&str, &str)> = listing
+            .patterns
+            .iter()
+            .map(|p| (p.pattern.as_str(), p.source.as_str()))
+            .collect();
+        let system = prefix.join("etc/gitattributes").display().to_string();
+        assert_eq!(
+            listed,
+            [("*.sys", system.as_str()), ("*.glob", "~/.gitattributes")]
+        );
     }
 }

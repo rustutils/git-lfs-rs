@@ -36,6 +36,14 @@ exclude_re = [
     # and the lock, which a test can't time.
     'match guard .* in Store::try_lock_partial',
     'replace == with != in Store::try_lock_partial',
+    # Reading a directory fails with nothing but a denied permission that a
+    # test can bring about.
+    'match guard .* with true in walk_for_gitattributes',
+    # Checking sizes before reading only saves reading large blobs, which
+    # the reader skips anyway, and a pointer is smaller than any of them.
+    'replace (==|&&|<) with (!=|\|\||<=) in read_pointers',
+    'match guard .* in read_pointers',
+    'replace < with <= in scan_tree',
 ]
 
 # cargo mutants adds mutants.out to this.

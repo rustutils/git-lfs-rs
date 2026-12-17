@@ -361,14 +361,11 @@ pub fn scan_index_pointers(repo: &Repo, reference: &str) -> Result<Vec<PointerEn
             .diff_index(reference, cached, false, false)
             .map_err(intent)?;
         for entry in entries {
-            // Skip symlinks (120000), submodules (160000), deletions,
-            // and an all-zero ID, which means the working tree content
-            // differs and Git hasn't hashed it.
-            if entry.dst_mode == "120000"
-                || entry.dst_mode == "160000"
-                || entry.status == 'D'
-                || entry.dst_sha.bytes().all(|b| b == b'0')
-            {
+            // Skip symlinks (120000), submodules (160000), and an all-zero
+            // ID, which a deletion has, and a change in the working tree
+            // that Git hasn't hashed.
+            let skipped_mode = matches!(entry.dst_mode.as_str(), "120000" | "160000");
+            if skipped_mode || entry.dst_sha.bytes().all(|b| b == b'0') {
                 continue;
             }
             let path = crate::path_from_bytes(entry.path_bytes());
@@ -650,5 +647,185 @@ mod tests {
             "{failure}"
         );
         assert!(failure.contains("no-such-ref"), "{failure}");
+    }
+
+    /// Write `content` as a blob, and stage it at `path` with `mode`,
+    /// without running any filter.
+    fn stage(repo: &Path, mode: &str, content: &[u8], path: &str) -> String {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .args(["hash-object", "-w", "--stdin"])
+            .current_dir(repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(content).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let oid = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let info = format!("{mode},{oid},{path}");
+        run(repo, &["update-index", "--add", "--cacheinfo", &info]);
+        oid
+    }
+
+    fn paths(entries: &[PointerEntry]) -> Vec<&Path> {
+        let mut paths: Vec<&Path> = entries.iter().filter_map(|e| e.path.as_deref()).collect();
+        paths.sort();
+        paths
+    }
+
+    /// Different blobs can hold the same LFS object, such as a pointer
+    /// with CRLF line endings. Its entry lists each path once.
+    #[test]
+    fn merges_the_paths_of_one_lfs_object() {
+        let repo = init_repo();
+        let pointer = String::from_utf8(pointer_text(b"shared payload")).unwrap();
+        commit_file(&repo, "first.bin", pointer.as_bytes());
+        commit_file(
+            &repo,
+            "second.bin",
+            pointer.replace('\n', "\r\n").as_bytes(),
+        );
+        commit_file(&repo, "first.bin", pointer.trim_end().as_bytes());
+
+        let result = scan_pointers(&Repo::open(repo.path()).unwrap(), &["HEAD"], &[]).unwrap();
+        assert_eq!(result.len(), 1, "{result:?}");
+        let mut paths = result[0].paths.clone();
+        paths.sort();
+        assert_eq!(paths, [Path::new("first.bin"), Path::new("second.bin")]);
+    }
+
+    #[test]
+    fn scan_pointers_reporting_counts_what_it_finds() {
+        let repo = init_repo();
+        commit_file(&repo, "a.bin", &pointer_text(b"a"));
+        commit_file(&repo, "b.bin", &pointer_text(b"b"));
+        let mut reported = Vec::new();
+        let result =
+            scan_pointers_reporting(&Repo::open(repo.path()).unwrap(), &["HEAD"], &[], |n| {
+                reported.push(n)
+            })
+            .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(reported, [1, 2]);
+    }
+
+    #[test]
+    fn scan_tree_blobs_lists_each_blob_in_a_range_once() {
+        let repo = init_repo();
+        commit_file(&repo, "a.txt", b"1");
+        let first = head_oid(&repo);
+        commit_file(&repo, "b.txt", b"2");
+        commit_file(&repo, "a.txt", b"3");
+        let range = format!("{first}..HEAD");
+        let blobs = scan_tree_blobs(&Repo::open(repo.path()).unwrap(), &range).unwrap();
+        let mut listed: Vec<(&Path, u64)> =
+            blobs.iter().map(|b| (b.path.as_path(), b.size)).collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                (Path::new("a.txt"), 1),
+                (Path::new("a.txt"), 1),
+                (Path::new("b.txt"), 1)
+            ]
+        );
+        let oids: HashSet<&str> = blobs.iter().map(|b| b.blob_oid.as_str()).collect();
+        assert_eq!(oids.len(), 3);
+    }
+
+    /// Pointers at paths with `filter=lfs` are listed, but not those at
+    /// other paths or symlinks, even a symlink whose target is a pointer.
+    #[cfg(unix)]
+    #[test]
+    fn scan_index_lfs_lists_the_tracked_pointers() {
+        let repo = init_repo();
+        let dir = repo.path();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        run(dir, &["add", ".gitattributes"]);
+        stage(dir, "100644", &pointer_text(b"a"), "a.bin");
+        stage(dir, "100644", &pointer_text(b"b"), "dir/b.bin");
+        stage(dir, "100644", &pointer_text(b"c"), "c.dat");
+        stage(dir, "120000", &pointer_text(b"d"), "link.bin");
+        let found = scan_index_lfs(&Repo::open(dir).unwrap()).unwrap();
+        assert_eq!(paths(&found), [Path::new("a.bin"), Path::new("dir/b.bin")]);
+    }
+
+    /// In a sparse checkout, a pointer whose directory isn't checked out is
+    /// left out.
+    #[test]
+    fn scan_index_lfs_skips_what_a_sparse_checkout_leaves_out() {
+        let repo = init_repo();
+        let dir = repo.path();
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        run(dir, &["add", ".gitattributes"]);
+        run(dir, &["config", "core.sparseCheckout", "true"]);
+        std::fs::create_dir(dir.join("in")).unwrap();
+        stage(dir, "100644", &pointer_text(b"top"), "top.bin");
+        stage(dir, "100644", &pointer_text(b"in"), "in/a.bin");
+        stage(dir, "100644", &pointer_text(b"out"), "out/b.bin");
+        let found = scan_index_lfs(&Repo::open(dir).unwrap()).unwrap();
+        assert_eq!(paths(&found), [Path::new("in/a.bin"), Path::new("top.bin")]);
+    }
+
+    /// A staged pointer is found, but not a staged symlink whose target is
+    /// a pointer. The pointer's blob ID has no `0` in it, as a check that
+    /// only an all-zero ID is skipped.
+    #[cfg(unix)]
+    #[test]
+    fn scan_index_pointers_finds_staged_pointers() {
+        let repo = init_repo();
+        let dir = repo.path();
+        commit_file(&repo, "base.txt", b"base");
+        let pointer = (0..)
+            .map(|n| pointer_text(format!("payload {n}").as_bytes()))
+            .find(|p| {
+                let out = std::process::Command::new("git")
+                    .args(["hash-object", "--stdin"])
+                    .current_dir(dir)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .and_then(|mut c| {
+                        use std::io::Write;
+                        c.stdin.take().unwrap().write_all(p)?;
+                        c.wait_with_output()
+                    })
+                    .unwrap();
+                !out.stdout.trim_ascii().contains(&b'0')
+            })
+            .unwrap();
+        std::fs::write(dir.join("new.bin"), &pointer).unwrap();
+        let target = String::from_utf8(pointer_text(b"linked")).unwrap();
+        std::os::unix::fs::symlink(target, dir.join("link.bin")).unwrap();
+        run(dir, &["add", "new.bin", "link.bin"]);
+
+        let found = scan_index_pointers(&Repo::open(dir).unwrap(), "HEAD").unwrap();
+        assert_eq!(paths(&found), [Path::new("new.bin")]);
+    }
+
+    /// With no commit to compare with, or in a bare repository, there's
+    /// nothing staged.
+    #[test]
+    fn scan_index_pointers_is_empty_without_a_commit_or_a_work_tree() {
+        let repo = init_repo();
+        stage(repo.path(), "100644", &pointer_text(b"a"), "a.bin");
+        let found = scan_index_pointers(&Repo::open(repo.path()).unwrap(), "HEAD").unwrap();
+        assert!(found.is_empty(), "{found:?}");
+
+        commit_file(&repo, "b.bin", &pointer_text(b"b"));
+        let bare = tempfile::TempDir::new().unwrap();
+        run(
+            bare.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                repo.path().to_str().unwrap(),
+                ".",
+            ],
+        );
+        let found = scan_index_pointers(&Repo::open(bare.path()).unwrap(), "HEAD").unwrap();
+        assert!(found.is_empty(), "{found:?}");
     }
 }
