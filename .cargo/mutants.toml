@@ -8,6 +8,8 @@ exclude_re = [
     'replace \| with \^ in Oid::from_hex',
     # The same for the read bits shifted onto the execute bits.
     'replace \| with \^ in ModePolicy::dir_mode',
+    # And for the bits Git's rename hash shifts together.
+    'replace \^ with \| in spans',
     # These only change trace lines, which the CLI tests check.
     'replace trace_\w+ with \(\)',
     'ErrorKind::NotFound .* in AskpassHelper::spawn',
@@ -16,6 +18,16 @@ exclude_re = [
     'NetrcCredentialHelper::from_default_location',
     # A zero `expires_in` is filtered out before this comparison.
     'replace > with >= in compute_expires_at',
+    # Only differ for files above 512 MB.
+    'replace > with (==|>=) in Reader<.*>::text',
+    'replace > with (==|>=) in TreeDiff<.*>::similarity',
+    # Only differs in a build without gitoxide, and these build with it.
+    'replace != with == in choose',
+    # Only logs a warning, which the CLI tests check.
+    'replace warn_unavailable with \(\)',
+    # Only reached for a submodule in a diff of the working tree, which is
+    # refused before.
+    'NoSubmodules>::status',
     # Only differs at the exact instant, which a test can't pin down.
     'replace < with <= in is_expired_within',
     'replace > with >= in Store::cleanup_tmp_dir',

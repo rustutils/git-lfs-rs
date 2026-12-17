@@ -5,7 +5,7 @@
 //! would have found, including `color.diff=always` from "fetch-recent
 //! commits" onward.
 
-use crate::harness::{Commit, Repo, Test, oid};
+use crate::harness::{Commit, Repo, Test, gitoxide, oid};
 
 const NAME: &str = "fetch-recent";
 const CONTENT: [&str; 6] = [
@@ -394,4 +394,36 @@ fn fetch_recent_matches_paths_git_quotes() {
             clone.refute_local_object(&oid("old"));
         }
     }
+}
+
+/// With the gitoxide backend and `core.quotePath` off, a previous version
+/// of a file whose name Git quotes, and that isn't ASCII, keeps its name,
+/// so `lfs.fetchinclude` still matches it.
+#[test]
+fn fetch_recent_with_gitoxide_keeps_names_that_are_not_ascii() {
+    if !gitoxide() {
+        return;
+    }
+    let t = Test::new();
+    t.remote("fetch-recent-quoted");
+    let repo = t.clone("fetch-recent-quoted", "fetch-recent-quoted");
+    repo.lfs(["track", "*.dat"]).ok();
+    let name = "\u{fc}\tname.dat";
+    repo.add_commits(&[
+        Commit::new().days_ago(3).file(name, "old"),
+        Commit::new().days_ago(1).file(name, "new"),
+    ]);
+    repo.git(["push", "origin", "main"]).ok();
+
+    let clone = t.clone("fetch-recent-quoted", "clone");
+    clone.remove_local_objects();
+    for (key, value) in recent_config("0", "7") {
+        clone.git(["config", key, value]).ok();
+    }
+    clone.git(["config", "core.quotePath", "false"]).ok();
+    clone.git(["config", "lfs.fetchinclude", "\u{fc}*"]).ok();
+
+    clone.lfs(["fetch", "--recent"]).ok();
+    clone.assert_local_object(&oid("new"), 3);
+    clone.assert_local_object(&oid("old"), 3);
 }

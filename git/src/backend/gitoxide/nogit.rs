@@ -371,3 +371,145 @@ impl Backend for NoGit {
         Err(unsupported())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{DiffSide, Shell};
+    use crate::tests::in_child;
+
+    #[test]
+    fn refuses_all_but_the_config() {
+        let b = NoGit {
+            layout: Err(Error::NotARepository("none".into())),
+        };
+        let (path, name, paths) = (Path::new("x"), OsStr::new("x"), [OsString::from("x")]);
+        let scope = ConfigScope::Local;
+        let limits = Limits::default();
+        let refused = [
+            ("layout", b.layout().is_err()),
+            ("empty_tree", b.empty_tree().is_err()),
+            ("config_file", b.config_file(path).is_err()),
+            ("config_blob", b.config_blob("HEAD").is_err()),
+            ("current_branch", b.current_branch().is_err()),
+            ("remotes", b.remotes().is_err()),
+            ("config_get", b.config_get(&scope, "a.b").is_err()),
+            ("config_set", b.config_set(&scope, "a.b", "c").is_err()),
+            ("config_unset", b.config_unset(&scope, "a.b").is_err()),
+            ("resolve", b.resolve(name).is_err()),
+            ("ref_name", b.ref_name("x", false).is_err()),
+            ("full_ref_name", b.full_ref_name(name).is_err()),
+            ("ref_exists", b.ref_exists(name).is_err()),
+            ("update_ref", b.update_ref(name, "a", "b").is_err()),
+            ("refs", b.refs(&[]).is_err()),
+            ("refs_by_date", b.refs_by_date().is_err()),
+            ("committer_time", b.committer_time("x").is_err()),
+            (
+                "remote_branches",
+                b.remote_branches_containing("x").is_err(),
+            ),
+            ("worktrees", b.worktrees().is_err()),
+            ("header_reader", b.header_reader().is_err()),
+            ("object_reader", b.object_reader().is_err()),
+            ("object_exists", b.object_exists("x").is_err()),
+            (
+                "read_object",
+                b.read_object("blob", "x", &mut |_| Ok(())).is_err(),
+            ),
+            ("write_object", b.write_object("blob", b"x").is_err()),
+            ("uses_sha256", b.uses_sha256().is_err()),
+            ("tree_entry", b.tree_entry(name, "x").is_err()),
+            ("tree_blobs", b.tree_blobs("x").is_err()),
+            (
+                "entries_with_attr",
+                b.index_entries_with_attr("a", "b").is_err(),
+            ),
+            ("diff_index", b.diff_index("x", true, true, true).is_err()),
+            ("refresh_index", b.refresh_index(None).is_err()),
+            ("ls_files", b.ls_files(None).is_err()),
+            ("ls_files_excluded", b.ls_files_excluded(name).is_err()),
+            ("changed_files", b.changed_files("x", None).is_err()),
+            ("has_changes", b.has_changes(&[path]).is_err()),
+            ("has_tracked_changes", b.has_tracked_changes().is_err()),
+            (
+                "rev_list_objects",
+                b.rev_list_objects(&[], &[], &limits).is_err(),
+            ),
+            ("commits", b.commits(&paths, &[]).is_err()),
+            ("changed_paths", b.changed_paths(&[], &[], &limits).is_err()),
+            ("reflog", b.reflog("x").is_err()),
+            (
+                "log_pointers",
+                b.log_pointers(&[], None, false, DiffSide::Added).is_err(),
+            ),
+            ("git_dir_at", b.git_dir_at(path).is_err()),
+            ("remote_tags", b.remote_tags("x").is_err()),
+            ("fetch", b.fetch(&[]).is_err()),
+            ("clone_repository", b.clone_repository(&[], &[]).is_err()),
+            ("submodule_foreach", b.submodule_foreach("true").is_err()),
+            ("fast_export", b.fast_export(&paths, &[]).is_err()),
+            ("fast_import", b.fast_import(None).is_err()),
+            ("checkout_head", b.checkout_head().is_err()),
+            ("add", b.add(&paths).is_err()),
+            ("has_staged_changes", b.has_staged_changes(&paths).is_err()),
+            ("commit_only", b.commit_only(name, &paths).is_err()),
+        ];
+        for (operation, is_refused) in refused {
+            assert!(is_refused, "{operation} wasn't refused");
+        }
+        assert_eq!(b.inside_work_tree(), None);
+        assert_eq!(b.inside_git_dir(), None);
+        assert_eq!(b.prefix(), None);
+        assert_eq!(b.git_version(), None);
+        assert_eq!(b.system_attributes_var(), None);
+        assert!(!b.remote_exists("origin"));
+    }
+
+    /// Outside a repository, the config is the global file, with what it
+    /// includes, and the overrides in the environment, as `git` lists it.
+    #[test]
+    fn reads_the_config_as_git_does_outside_a_repository() {
+        if !in_child(
+            module_path!(),
+            "reads_the_config_as_git_does_outside_a_repository",
+            |c| {
+                let tmp = tempfile::tempdir().unwrap();
+                c.env("HOME", tmp.path())
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_PARAMETERS", "'p.q'='param'")
+                    .env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "c.k")
+                    .env("GIT_CONFIG_VALUE_0", "count");
+                tmp
+            },
+        ) {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[lfs]\n\tgitBackend = gitoxide-only\n[a]\n\tb = global\n\
+             [include]\n\tpath = included\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("included"), "[i]\n\tj = included\n").unwrap();
+        let outside = home.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+
+        assert_eq!(setting().as_deref(), Some("gitoxide-only"));
+        let b = NoGit {
+            layout: Err(Error::NotARepository("none".into())),
+        };
+        let config = b.config().unwrap();
+        assert!(
+            config.contains(&("i.j".into(), "included".into())),
+            "{config:?}"
+        );
+        assert_eq!(config, Shell::open(&outside).0.config().unwrap());
+
+        // With gitoxide-only set, gix answers outside a repository.
+        let (backend, layout) = crate::backend::open(&outside);
+        assert!(format!("{backend:?}").starts_with("NoGit"), "{backend:?}");
+        assert!(matches!(layout, Err(Error::NotARepository(_))));
+    }
+}

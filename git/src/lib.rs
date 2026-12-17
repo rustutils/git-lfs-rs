@@ -136,6 +136,62 @@ pub(crate) mod tests {
         }
     }
 
+    /// Run a test again in a process of its own, with an environment
+    /// `env` sets up, for a test that needs environment variables.
+    ///
+    /// Call it first, with `module_path!()` and the test's name. The test
+    /// returns where it returns false, and goes on in the new process,
+    /// where it returns true. The new process starts without the `GIT_*`
+    /// variables that pick a repository or config, and without
+    /// `XDG_CONFIG_HOME`.
+    ///
+    /// `env` only runs here, so it's also where files for the test are
+    /// made. What it returns, such as a temporary directory, is kept
+    /// until the new process is done.
+    pub fn in_child<T>(
+        module: &str,
+        test: &str,
+        env: impl FnOnce(&mut std::process::Command) -> T,
+    ) -> bool {
+        const CHILD: &str = "GIT_LFS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        // Test names leave out the crate.
+        let module = module.split_once("::").map_or("", |(_, rest)| rest);
+        let name = format!("{module}::{test}");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([&name, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1");
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_CONFIG",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_LFS_BACKEND",
+            "XDG_CONFIG_HOME",
+        ] {
+            command.env_remove(var);
+        }
+        let _kept = env(&mut command);
+        let out = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{name} failed in its own process:\n{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     /// A small random number generator, so that random tests repeat.
     #[cfg(feature = "gitoxide")]
     pub struct Rng(pub u64);

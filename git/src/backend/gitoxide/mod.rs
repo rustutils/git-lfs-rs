@@ -20,6 +20,8 @@ mod index;
 mod log_scan;
 mod nogit;
 mod objects;
+#[cfg(test)]
+mod parity;
 mod refs;
 mod rev_list;
 mod status;
@@ -823,6 +825,13 @@ mod tests {
             classified(Class::Validation),
             GixError::Other { .. }
         ));
+        assert!(matches!(
+            classified(Class::PermissionDenied),
+            GixError::Io {
+                kind: io::ErrorKind::Other,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1012,5 +1021,291 @@ mod tests {
             repo.find_object(id).or_gix(),
             Err(GixError::NotFound { .. })
         ));
+    }
+
+    /// The backend a directory gets, as its name in the debug output.
+    fn backend_at(dir: &Path) -> String {
+        let (backend, _) = crate::backend::open(dir);
+        let shown = format!("{backend:?}");
+        if shown.starts_with("Gitoxide") {
+            let falls_back = shown.contains("falls_back: true");
+            return format!("Gitoxide {}", if falls_back { "with git" } else { "only" });
+        }
+        shown.split([' ', '(', '{']).next().unwrap().to_owned()
+    }
+
+    /// Directories for the backend tests: a repository that asks for
+    /// `gitoxide-only`, one that asks for nothing, and one outside both.
+    fn backend_dirs() -> tempfile::TempDir {
+        use crate::tests::commit_helper::run;
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["only", "plain"] {
+            run(tmp.path(), &["init", "-q", name]);
+        }
+        run(
+            &tmp.path().join("only"),
+            &["config", "lfs.gitBackend", "gitoxide-only"],
+        );
+        std::fs::create_dir(tmp.path().join("outside")).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn git_lfs_backend_wins_over_the_setting() {
+        if !crate::tests::in_child(
+            module_path!(),
+            "git_lfs_backend_wins_over_the_setting",
+            |c| {
+                let tmp = backend_dirs();
+                c.env("GIT_LFS_BACKEND", "gitoxide").env("DIRS", tmp.path());
+                tmp
+            },
+        ) {
+            return;
+        }
+        let dirs = PathBuf::from(std::env::var_os("DIRS").unwrap());
+        assert_eq!(super::super::env_setting().as_deref(), Some("gitoxide"));
+        assert_eq!(backend_at(&dirs.join("only")), "Gitoxide with git");
+        assert_eq!(backend_at(&dirs.join("plain")), "Gitoxide with git");
+        // Without a repository, gitoxide leaves it to `git`.
+        assert_eq!(backend_at(&dirs.join("outside")), "Shell");
+        let config = crate::Config::from_entries([], []);
+        assert_eq!(GitBackend::of(&config), GitBackend::Gitoxide);
+    }
+
+    #[test]
+    fn git_lfs_backend_can_ask_for_git() {
+        if !crate::tests::in_child(module_path!(), "git_lfs_backend_can_ask_for_git", |c| {
+            let tmp = backend_dirs();
+            c.env("GIT_LFS_BACKEND", "git").env("DIRS", tmp.path());
+            tmp
+        }) {
+            return;
+        }
+        let dirs = PathBuf::from(std::env::var_os("DIRS").unwrap());
+        assert_eq!(backend_at(&dirs.join("only")), "Shell");
+    }
+
+    #[test]
+    fn an_empty_git_lfs_backend_leaves_it_to_the_setting() {
+        if !crate::tests::in_child(
+            module_path!(),
+            "an_empty_git_lfs_backend_leaves_it_to_the_setting",
+            |c| {
+                let tmp = backend_dirs();
+                c.env("GIT_LFS_BACKEND", "").env("DIRS", tmp.path());
+                tmp
+            },
+        ) {
+            return;
+        }
+        let dirs = PathBuf::from(std::env::var_os("DIRS").unwrap());
+        assert_eq!(super::super::env_setting(), None);
+        assert_eq!(backend_at(&dirs.join("only")), "Gitoxide only");
+        assert_eq!(backend_at(&dirs.join("plain")), "Shell");
+        let setting = [("lfs.gitbackend".to_owned(), "gitoxide".to_owned())];
+        let config = crate::Config::from_entries(setting, []);
+        assert_eq!(GitBackend::of(&config), GitBackend::Gitoxide);
+    }
+
+    #[test]
+    fn a_directory_outside_a_repository_is_not_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Gitoxide::open(tmp.path()),
+            Err(Refused::NotARepository)
+        ));
+    }
+
+    #[test]
+    fn refs_in_files_are_read_and_reftable_is_not() {
+        let tmp = crate::tests::commit_helper::init_repo();
+        let config = tmp.path().join(".git/config");
+        let base = std::fs::read_to_string(&config).unwrap();
+        let base = base.replace("repositoryformatversion = 0", "repositoryformatversion = 1");
+        for (storage, opens) in [("FILES", true), ("reftable", false)] {
+            let extension = format!("[extensions]\n\trefStorage = {storage}\n");
+            std::fs::write(&config, format!("{base}{extension}")).unwrap();
+            assert_eq!(Gitoxide::open(tmp.path()).is_ok(), opens, "{storage}");
+        }
+    }
+
+    /// In a partial clone, Git fetches an object that's missing, so gix
+    /// can't say it doesn't exist.
+    #[test]
+    fn a_missing_object_in_a_partial_clone_goes_to_git() {
+        use crate::tests::commit_helper::{init_repo, run};
+        let tmp = init_repo();
+        let missing = "0".repeat(40);
+        let gix = || {
+            let (mut gitoxide, _) = Gitoxide::open(tmp.path()).unwrap();
+            gitoxide.falls_back = false;
+            gitoxide
+        };
+        assert!(!gix().object_exists(&missing).unwrap());
+        run(tmp.path(), &["config", "remote.origin.url", "../nowhere"]);
+        run(tmp.path(), &["config", "remote.origin.promisor", "true"]);
+        assert!(gix().object_exists(&missing).is_err());
+    }
+
+    /// A config file that can't be read is left to `git`, which says why.
+    #[test]
+    fn an_unreadable_config_file_goes_to_git() {
+        use crate::tests::commit_helper::init_repo;
+        let tmp = init_repo();
+        std::fs::create_dir(tmp.path().join("dir")).unwrap();
+        let (mut gitoxide, _) = Gitoxide::open(tmp.path()).unwrap();
+        gitoxide.falls_back = false;
+        let scope = ConfigScope::File("dir".into());
+        assert!(gitoxide.config_get(&scope, "a.b").is_err());
+        let scope = ConfigScope::File("missing".into());
+        assert_eq!(gitoxide.config_get(&scope, "a.b").unwrap(), None);
+    }
+
+    /// Where gix and `git` find the repository and the working tree for
+    /// the environment `vars` sets, run from `cwd` under a repository
+    /// with a subdirectory `sub`.
+    fn layout_in_child(test: &str, cwd: &str, vars: &[(&str, &str)]) {
+        use crate::tests::commit_helper::{commit_file, init_repo};
+        if !crate::tests::in_child(module_path!(), test, |c| {
+            let tmp = init_repo();
+            commit_file(&tmp, "a.txt", b"a");
+            std::fs::create_dir(tmp.path().join("sub")).unwrap();
+            let root = tmp.path().to_str().unwrap();
+            c.env("ROOT", root);
+            for (name, value) in vars {
+                c.env(name, value.replace("$ROOT", root));
+            }
+            tmp
+        }) {
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os("ROOT").unwrap()).join(cwd);
+        let (gitoxide, gix_layout) = Gitoxide::open(&dir).unwrap();
+        let (shell, git_layout) = Shell::open(&dir);
+        let git_layout = git_layout.unwrap();
+        assert_eq!(gix_layout.git_dir, git_layout.git_dir);
+        assert_eq!(gix_layout.work_tree.ok(), git_layout.work_tree.ok());
+        assert_eq!(gitoxide.prefix(), shell.prefix());
+        assert_eq!(gitoxide.inside_work_tree(), shell.inside_work_tree());
+    }
+
+    /// With `GIT_DIR` alone, the current directory is the working tree.
+    #[test]
+    fn git_dir_alone_makes_the_current_directory_the_work_tree() {
+        layout_in_child(
+            "git_dir_alone_makes_the_current_directory_the_work_tree",
+            "sub",
+            &[("GIT_DIR", "$ROOT/.git")],
+        );
+    }
+
+    #[test]
+    fn git_work_tree_sets_the_work_tree() {
+        layout_in_child(
+            "git_work_tree_sets_the_work_tree",
+            "sub",
+            &[("GIT_DIR", "$ROOT/.git"), ("GIT_WORK_TREE", "$ROOT")],
+        );
+    }
+
+    /// Git refuses an empty `GIT_WORK_TREE`, and so does gix.
+    #[test]
+    fn an_empty_git_work_tree_is_refused() {
+        if !crate::tests::in_child(module_path!(), "an_empty_git_work_tree_is_refused", |c| {
+            let tmp = crate::tests::commit_helper::init_repo();
+            c.env("ROOT", tmp.path())
+                .env("GIT_DIR", tmp.path().join(".git"))
+                .env("GIT_WORK_TREE", "");
+            tmp
+        }) {
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("ROOT").unwrap());
+        assert!(Gitoxide::open(&root).is_err());
+        assert!(Shell::open(&root).1.is_err());
+    }
+
+    /// `core.worktree` sets the working tree even inside the Git
+    /// directory, where there's none otherwise.
+    #[test]
+    fn core_worktree_sets_the_work_tree() {
+        use crate::tests::commit_helper::{init_repo, run};
+        let tmp = init_repo();
+        let root = tmp.path().to_str().unwrap();
+        run(tmp.path(), &["config", "core.worktree", root]);
+        let dir = tmp.path().join(".git");
+        let (gitoxide, gix_layout) = Gitoxide::open(&dir).unwrap();
+        let (shell, git_layout) = Shell::open(&dir);
+        assert_eq!(
+            gix_layout.work_tree.ok(),
+            git_layout.unwrap().work_tree.ok()
+        );
+        assert_eq!(gitoxide.inside_work_tree(), shell.inside_work_tree());
+    }
+
+    /// gix doesn't read `GIT_OBJECT_DIRECTORY`, so it leaves a repository
+    /// to `git` where it's set, but not where it's empty.
+    #[test]
+    fn git_object_directory_goes_to_git() {
+        if !crate::tests::in_child(module_path!(), "git_object_directory_goes_to_git", |c| {
+            let tmp = crate::tests::commit_helper::init_repo();
+            c.env("ROOT", tmp.path()).env("GIT_OBJECT_DIRECTORY", "");
+            tmp
+        }) {
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("ROOT").unwrap());
+        assert!(Gitoxide::open(&root).is_ok());
+        let objects = root.join(".git/objects");
+        // SAFETY: this process runs this test alone, on one thread.
+        unsafe { std::env::set_var("GIT_OBJECT_DIRECTORY", objects) };
+        assert!(matches!(
+            Gitoxide::open(&root),
+            Err(Refused::Unsupported(_))
+        ));
+    }
+
+    /// The global config file is `~/.gitconfig`, unless only the one under
+    /// `XDG_CONFIG_HOME` exists. An empty `XDG_CONFIG_HOME` is as if it
+    /// weren't set.
+    #[test]
+    fn finds_the_global_config_as_git_does() {
+        if !crate::tests::in_child(module_path!(), "finds_the_global_config_as_git_does", |c| {
+            let tmp = crate::tests::commit_helper::init_repo();
+            let home = tempfile::tempdir().unwrap();
+            c.env("ROOT", tmp.path())
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", "");
+            (tmp, home)
+        }) {
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("ROOT").unwrap());
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let xdg = home.join(".config/git/config");
+        std::fs::create_dir_all(xdg.parent().unwrap()).unwrap();
+        std::fs::write(&xdg, "[a]\n\tb = xdg\n").unwrap();
+        let (mut gitoxide, _) = Gitoxide::open(&root).unwrap();
+        gitoxide.falls_back = false;
+        let shell = Shell::open(&root).0;
+        let global = ConfigScope::Global;
+        assert_eq!(
+            gitoxide.config_get(&global, "a.b").unwrap().as_deref(),
+            Some("xdg")
+        );
+        assert_eq!(
+            gitoxide.config_get(&global, "a.b").unwrap(),
+            shell.config_get(&global, "a.b").unwrap()
+        );
+        std::fs::write(home.join(".gitconfig"), "[a]\n\tb = home\n").unwrap();
+        assert_eq!(
+            gitoxide.config_get(&global, "a.b").unwrap().as_deref(),
+            Some("home")
+        );
+        assert_eq!(
+            gitoxide.config_get(&global, "a.b").unwrap(),
+            shell.config_get(&global, "a.b").unwrap()
+        );
     }
 }

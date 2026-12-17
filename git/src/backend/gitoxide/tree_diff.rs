@@ -735,6 +735,15 @@ mod tests {
             &[("t/b", lf)],
             &[("t/a", "t/b")],
         );
+        // A file half the size of the other, which it's all of, is just
+        // similar enough.
+        let half = b"abcdefghi\n".repeat(2);
+        check(
+            "",
+            &[("d/a", half.clone())],
+            &[("e/b", [half, b"zzzzzzzzz\n".repeat(2)].concat())],
+            &[("d/a", "e/b")],
+        );
         // With more sources and destinations than `diff.renameLimit`
         // allows, there's no renaming but by content or name.
         let renamed = [("a/x", text("same", 0)), ("b/y", text("else", 0))];
@@ -747,6 +756,87 @@ mod tests {
             &edited,
             &[("a/x", "c/x2"), ("b/y", "d/y2")],
         );
+    }
+
+    /// Lines in different chunks with the same hash count as the same, as
+    /// they do for Git, which hashes them the same way.
+    #[test]
+    fn chunks_with_the_same_hash_match_as_in_git() {
+        use std::collections::HashMap;
+        // Lines that look random, so their hashes spread out.
+        let line = |n: u64| format!("{:016x}\n", n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut seen = HashMap::new();
+        // Enough lines for two to share a hash modulo Git's base, which
+        // two hashes alike in all their bits wouldn't be.
+        let (a, b) = (0..10_000)
+            .find_map(|n| {
+                let spans = super::spans(line(n).as_bytes(), true);
+                let hash = *spans.keys().next().unwrap();
+                seen.insert(hash, n).map(|other| (other, n))
+            })
+            .unwrap();
+        let file = |n: u64| line(n).repeat(20).into_bytes();
+        let [ours, git] = renames(&[], "", &[("d/old", file(a))], &[("e/new", file(b))]);
+        assert_eq!(git, [("d/old".to_owned(), "e/new".to_owned())]);
+        assert_eq!(ours, git);
+    }
+
+    /// `files` with each path borrowed.
+    fn borrowed(files: &[(String, Vec<u8>)]) -> Vec<(&str, Vec<u8>)> {
+        files.iter().map(|(p, c)| (p.as_str(), c.clone())).collect()
+    }
+
+    /// Renames found among files of random sizes, made from each other by
+    /// random edits, so that their scores land on Git's thresholds.
+    #[test]
+    fn finds_renames_as_git_does_at_random() {
+        let mut rng = crate::tests::Rng(0x5851_f42d_4c95_7f2d);
+        let file = |rng: &mut crate::tests::Rng, from: Option<&[u8]>| -> Vec<u8> {
+            let mut lines: Vec<String> = match from {
+                Some(from) => String::from_utf8(from.to_vec())
+                    .unwrap()
+                    .split_inclusive('\n')
+                    .map(str::to_owned)
+                    .collect(),
+                None => (0..1 + rng.below(24))
+                    .map(|n| format!("line {n:02} of {}\n", rng.below(3)))
+                    .collect(),
+            };
+            for _ in 0..rng.below(6) {
+                let at = rng.below(lines.len() + 1);
+                match rng.below(3) {
+                    0 if at < lines.len() => drop(lines.remove(at)),
+                    1 if at < lines.len() => lines[at] = format!("edit {}\n", rng.below(100)),
+                    _ => lines.insert(at, format!("new {}\n", rng.below(100))),
+                }
+            }
+            if rng.below(6) == 0 {
+                lines.push("x".repeat(60 + rng.below(80)));
+            }
+            let mut text = lines.concat();
+            if rng.below(4) == 0 {
+                text.pop();
+            }
+            text.into_bytes()
+        };
+        let names = ["file", "other", "name"];
+        for case in 0..40 {
+            let old: Vec<(String, Vec<u8>)> = (0..1 + rng.below(3))
+                .map(|i| {
+                    let path = format!("o{i}/{}", names[rng.below(names.len())]);
+                    (path, file(&mut rng, None))
+                })
+                .collect();
+            let new: Vec<(String, Vec<u8>)> = (0..1 + rng.below(3))
+                .map(|i| {
+                    let path = format!("n{i}/{}", names[rng.below(names.len())]);
+                    let from = (rng.below(4) != 0).then(|| &old[rng.below(old.len())].1[..]);
+                    (path, file(&mut rng, from))
+                })
+                .collect();
+            let [ours, git] = renames(&[], "", &borrowed(&old), &borrowed(&new));
+            assert_eq!(ours, git, "case {case}: {old:?} to {new:?}");
+        }
     }
 
     /// The ID that `git rev-parse` gives for `rev` in `dir`.

@@ -236,28 +236,33 @@ fn lines(text: &[u8]) -> Result<Vec<&str>, GixError> {
 /// escapes, where it has a character that needs one, or with
 /// `quote_path`, a byte that isn't ASCII.
 fn quote(path: &[u8], quote_path: bool) -> Result<String, GixError> {
-    if std::str::from_utf8(path).is_err() {
+    let Ok(path) = std::str::from_utf8(path) else {
         return unsupported(Unsupported::Operation("paths that aren't UTF-8"));
-    }
+    };
     let needs =
-        |b: u8| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\' || (quote_path && b >= 0x80);
-    if !path.iter().any(|b| needs(*b)) {
-        return Ok(String::from_utf8_lossy(path).into_owned());
+        |c: char| c < ' ' || c == '\x7f' || c == '"' || c == '\\' || (quote_path && !c.is_ascii());
+    if !path.chars().any(needs) {
+        return Ok(path.to_owned());
     }
     let mut quoted = String::from("\"");
-    for &b in path {
-        match b {
-            0x07 => quoted.push_str("\\a"),
-            0x08 => quoted.push_str("\\b"),
-            b'\t' => quoted.push_str("\\t"),
-            b'\n' => quoted.push_str("\\n"),
-            0x0b => quoted.push_str("\\v"),
-            0x0c => quoted.push_str("\\f"),
-            b'\r' => quoted.push_str("\\r"),
-            b'"' => quoted.push_str("\\\""),
-            b'\\' => quoted.push_str("\\\\"),
-            b if needs(b) => quoted.push_str(&format!("\\{b:03o}")),
-            b => quoted.push(char::from(b)),
+    for c in path.chars() {
+        match c {
+            '\x07' => quoted.push_str("\\a"),
+            '\x08' => quoted.push_str("\\b"),
+            '\t' => quoted.push_str("\\t"),
+            '\n' => quoted.push_str("\\n"),
+            '\x0b' => quoted.push_str("\\v"),
+            '\x0c' => quoted.push_str("\\f"),
+            '\r' => quoted.push_str("\\r"),
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            // Each byte of a character that isn't ASCII, in octal.
+            c if needs(c) => {
+                for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                    quoted.push_str(&format!("\\{b:03o}"));
+                }
+            }
+            c => quoted.push(c),
         }
     }
     quoted.push('"');
@@ -269,6 +274,28 @@ mod tests {
     use crate::backend::gitoxide::Gitoxide;
     use crate::backend::{Backend, DiffSide, Shell};
     use crate::tests::commit_helper::{commit_file, init_repo};
+
+    /// Paths are quoted as Git's `quote_c_style` quotes them.
+    #[test]
+    fn quotes_paths_as_git_does() {
+        for (path, quote_path, quoted) in [
+            ("plain name", true, "plain name"),
+            ("a\tb", true, "\"a\\tb\""),
+            ("\x07\x08\n\x0b\x0c\r", true, "\"\\a\\b\\n\\v\\f\\r\""),
+            ("say \"hi\"", true, "\"say \\\"hi\\\"\""),
+            ("back\\slash", true, "\"back\\\\slash\""),
+            ("\x01\x1f\x7f", true, "\"\\001\\037\\177\""),
+            ("\u{fc}", true, "\"\\303\\274\""),
+            ("\u{fc}", false, "\u{fc}"),
+            ("\u{fc}\t", false, "\"\u{fc}\\t\""),
+        ] {
+            assert_eq!(
+                super::quote(path.as_bytes(), quote_path).unwrap(),
+                quoted,
+                "{path:?}"
+            );
+        }
+    }
 
     #[test]
     fn reads_pointers_as_git_log_does() {
